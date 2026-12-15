@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.10](https://github.com/sincekmori/llm-catalog/compare/llm-catalog-core-v0.10.9...llm-catalog-core-v0.10.10) (2026-12-15)
+
+
+### Bug Fixes
+
+* refresh the embedded models.dev cost snapshot ([cbc8421](https://github.com/sincekmori/llm-catalog/commit/cbc8421f70dda4cef0de41793f026bf09acc6973))
+
 ## [0.10.9](https://github.com/sincekmori/llm-catalog/compare/llm-catalog-core-v0.10.8...llm-catalog-core-v0.10.9) (2026-12-09)
 
 
