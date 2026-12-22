@@ -22,7 +22,7 @@ members = [
 
 [[package]]
 name = "ai"
-version = "0.9.0"
+version = "0.12.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx2" },
@@ -30,9 +30,9 @@ dependencies = [
     { name = "pydantic" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c1/ef/a7b355eae1dd8c0548b26d47defdb619d45cfd4d1089573b03dc412e087b/ai-0.9.0.tar.gz", hash = "sha256:5e1b17873fde72e595c2b7a4507c30f321077ae2cb5e35d485da5b7fb635ae9f", size = 1255539, upload-time = "2026-11-04T17:54:00.617Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/24/86/ae8c0b3a356d8e459fb91ad365eb22b421f5af0e7ff1b2631f462253f535/ai-0.12.0.tar.gz", hash = "sha256:4c7dab334bcdfaea0909ba9b08fc2d1c40e58b594de3eb7d0e3c672731efae75", size = 1495774, upload-time = "2026-12-14T17:45:49.461Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/5b/d2/e9140079692df1930d1c950c56e0de5bd9e2ef83b73499b4f20133afe478/ai-0.9.0-py3-none-any.whl", hash = "sha256:108f267041cb5445a82e8a2a248ad2db7e95a081cceabf861a1371cfc04b641c", size = 219448, upload-time = "2026-11-04T17:53:59.366Z" },
+    { url = "https://files.pythonhosted.org/packages/e4/1a/69c059caa2c6d658d83ff232a8582fdc2ae2c1194961d437b34f9ef2dc57/ai-0.12.0-py3-none-any.whl", hash = "sha256:cddd32fadf18d67fde302389db336a8f96d9b8459f1110f5d1d94ee214f2c77a", size = 336824, upload-time = "2026-12-14T17:45:48.146Z" },
 ]
 
 [package.optional-dependencies]
@@ -1389,7 +1389,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "ai", extras = ["anthropic", "openai"], specifier = ">=0.7.0,<0.10" },
+    { name = "ai", extras = ["anthropic", "openai"], specifier = ">=0.7.0,<0.13" },
     { name = "httpx2", specifier = ">=2.12" },
     { name = "llm-catalog-core", extras = ["httpx2"], editable = "packages/llm-catalog-core" },
 ]
