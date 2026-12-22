@@ -21,6 +21,21 @@ updates:
       interval: weekly
     cooldown:
       default-days: 1
+    # These are libraries: a new release may raise an upper bound, but it must not
+    # raise the oldest version we still support.
+    versioning-strategy: widen
+    # Our own packages come from the workspace, not from PyPI. Dependabot tries to
+    # update them anyway, cannot, and marks the whole job as failed.
+    ignore:
+      - dependency-name: "llm-catalog*"
     groups:
       python:
         patterns: ["*"]
+        # Dependabot cannot tell the current version of these, and a single one in
+        # the group can make it drop every update without opening a PR:
+        # - names with extras, such as "ai[anthropic,openai]"
+        #   (https://github.com/dependabot/dependabot-core/issues/16431)
+        # - uv-build, because uv.lock does not contain build requirements
+        # Outside the group each one gets a PR of its own, but only when its upper
+        # bound has to move.
+        exclude-patterns: ["*[*]", "uv-build"]
