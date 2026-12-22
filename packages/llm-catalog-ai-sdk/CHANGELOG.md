@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.3](https://github.com/sincekmori/llm-catalog/compare/llm-catalog-ai-sdk-v0.2.2...llm-catalog-ai-sdk-v0.2.3) (2026-12-22)
+
+
+### Bug Fixes
+
+* **ai-sdk:** allow ai 0.10.x to 0.12.x, whose changes (evaluate() renamed to decide(), reworked provider errors, an xAI provider) do not break the provider, Model, protocol, or InferenceRequestParams surface this adapter uses ([d80ca0f](https://github.com/sincekmori/llm-catalog/commit/d80ca0feb5c3401c8a31903ad8efe4ef47d3138e))
+
 ## [0.2.2](https://github.com/sincekmori/llm-catalog/compare/llm-catalog-ai-sdk-v0.2.1...llm-catalog-ai-sdk-v0.2.2) (2026-11-16)
 
 
