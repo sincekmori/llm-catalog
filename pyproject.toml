@@ -1,7 +1,7 @@
-# Virtual workspace root for the llm-catalog monorepo.
+# Workspace root for the llm-catalog monorepo.
 #
-# This root declares no [project] of its own — it only wires the workspace
-# members together and centralises tooling config (ruff / ty / pytest) so every
+# This root is never built or published — it only wires the workspace members
+# together and centralises tooling config (ruff / ty / pytest) so every
 # distribution is linted and type-checked the same way.
 #
 # Distributions (see packages/*):
@@ -25,11 +25,35 @@
 [tool.uv.workspace]
 members = ["packages/*"]
 
-# Dev-time resolution: adapters depend on llm-catalog-core via the workspace
-# copy, not PyPI. The published wheels still carry the version constraint from
-# each member's `dependencies`.
+# The root is a project of its own only because of Dependabot. When it finds a
+# name and a description here, it takes the repository for a library and raises
+# only the upper bounds of version ranges. Without them it also raises the lower
+# bounds, which would drop versions the published packages still support.
+# `versioning-strategy` in dependabot.yml cannot do this: for uv, GitHub rejects
+# `widen` and silently drops `increase-if-necessary`
+# (https://github.com/dependabot/dependabot-core/issues/14908).
+#
+# Depending on every member keeps `uv sync` installing all of them.
+[project]
+name = "llm-catalog-workspace"
+version = "0"
+description = "Development workspace for the llm-catalog packages, never built or published"
+requires-python = ">=3.12"
+dependencies = [
+    "llm-catalog-core",
+    "llm-catalog-pydantic-ai",
+    "llm-catalog-ai-sdk",
+    "llm-catalog-litellm",
+]
+
+# Dev-time resolution: the adapters and this root depend on the workspace copies,
+# not PyPI. The published wheels still carry the version constraint from each
+# member's `dependencies`.
 [tool.uv.sources]
 llm-catalog-core = { workspace = true }
+llm-catalog-pydantic-ai = { workspace = true }
+llm-catalog-ai-sdk = { workspace = true }
+llm-catalog-litellm = { workspace = true }
 
 # Dev tooling shared across the whole workspace. Installed into the root .venv by
 # `uv sync`. Pinned to recent lower bounds and kept current via `uv lock

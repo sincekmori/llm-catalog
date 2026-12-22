@@ -17,16 +17,7 @@ members = [
     "llm-catalog-core",
     "llm-catalog-litellm",
     "llm-catalog-pydantic-ai",
-]
-
-[manifest.dependency-groups]
-dev = [
-    { name = "pytest", specifier = ">=9" },
-    { name = "pytest-asyncio", specifier = ">=1.2" },
-    { name = "pyyaml", specifier = ">=6.0" },
-    { name = "respx", specifier = ">=0.23" },
-    { name = "ruff", specifier = ">=0.16.3" },
-    { name = "ty", specifier = ">=0.0.73" },
+    "llm-catalog-workspace",
 ]
 
 [[package]]
@@ -1457,6 +1448,45 @@ requires-dist = [
     { name = "httpx2", specifier = ">=2.7" },
     { name = "llm-catalog-core", extras = ["httpx2"], editable = "packages/llm-catalog-core" },
     { name = "pydantic-ai", specifier = ">=2.51" },
+]
+
+[[package]]
+name = "llm-catalog-workspace"
+version = "0"
+source = { virtual = "." }
+dependencies = [
+    { name = "llm-catalog-ai-sdk" },
+    { name = "llm-catalog-core" },
+    { name = "llm-catalog-litellm" },
+    { name = "llm-catalog-pydantic-ai" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+    { name = "pytest-asyncio" },
+    { name = "pyyaml" },
+    { name = "respx" },
+    { name = "ruff" },
+    { name = "ty" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "llm-catalog-ai-sdk", editable = "packages/llm-catalog-ai-sdk" },
+    { name = "llm-catalog-core", editable = "packages/llm-catalog-core" },
+    { name = "llm-catalog-litellm", editable = "packages/llm-catalog-litellm" },
+    { name = "llm-catalog-pydantic-ai", editable = "packages/llm-catalog-pydantic-ai" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pytest", specifier = ">=9" },
+    { name = "pytest-asyncio", specifier = ">=1.2" },
+    { name = "pyyaml", specifier = ">=6.0" },
+    { name = "respx", specifier = ">=0.23" },
+    { name = "ruff", specifier = ">=0.16.3" },
+    { name = "ty", specifier = ">=0.0.73" },
 ]
 
 [[package]]
