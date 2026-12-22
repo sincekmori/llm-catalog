@@ -34,7 +34,7 @@ version stops honouring a custom client, the documented fallback — §6.2 route
 import json
 import os
 import warnings
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -153,7 +153,7 @@ class ChatCatalogLLM(CustomLLM):
         self._catalog = None
 
     def _resolve(
-        self, model: str, litellm_params: dict[str, Any] | None
+        self, model: str, litellm_params: Mapping[str, Any] | None
     ) -> ResolvedModel:
         catalog = self.get_catalog()
         # A model string "{provider}/{name}" reaches us as name="{name}"; the
@@ -172,8 +172,8 @@ class ChatCatalogLLM(CustomLLM):
     def _prep(
         self,
         model: str,
-        optional_params: dict[str, Any] | None,
-        litellm_params: dict[str, Any] | None,
+        optional_params: Mapping[str, Any] | None,
+        litellm_params: Mapping[str, Any] | None,
     ) -> tuple[ResolvedModel, str, dict[str, Any]]:
         rm = self._resolve(model, litellm_params)
         prefix = _VENDOR_TO_LITELLM.get(rm.vendor)
@@ -242,23 +242,25 @@ class ChatCatalogLLM(CustomLLM):
         return HTTPHandler(client=client)
 
     # --- CustomLLM interface ------------------------------------------------
+    # LiteLLM 1.109 annotates these parameters as ``list``/``dict`` and newer
+    # releases as ``Sequence``/``Mapping``; the wider types satisfy both.
 
     def completion(
         self,
         model: str,
-        messages: list,
+        messages: Sequence[Any],
         api_base: str,
-        custom_prompt_dict: dict,
+        custom_prompt_dict: Mapping[str, Any],
         model_response: ModelResponse,
         print_verbose: Any,
         encoding: Any,
         api_key: Any,
         logging_obj: Any,
-        optional_params: dict,
+        optional_params: Mapping[str, Any],
         acompletion: Any = None,
-        litellm_params: dict | None = None,
+        litellm_params: Mapping[str, Any] | None = None,
         logger_fn: Any = None,
-        headers: dict | None = None,
+        headers: Mapping[str, Any] | None = None,
         timeout: Any = None,
         client: Any = None,
     ) -> ModelResponse:
@@ -266,7 +268,7 @@ class ChatCatalogLLM(CustomLLM):
         return _as_response(
             litellm.completion(
                 model=inner_model,
-                messages=messages,
+                messages=list(messages),
                 api_base=rm.base_url,
                 api_key=rm.api_key(),
                 client=self._sync_client(rm),
@@ -277,19 +279,19 @@ class ChatCatalogLLM(CustomLLM):
     async def acompletion(
         self,
         model: str,
-        messages: list,
+        messages: Sequence[Any],
         api_base: str,
-        custom_prompt_dict: dict,
+        custom_prompt_dict: Mapping[str, Any],
         model_response: ModelResponse,
         print_verbose: Any,
         encoding: Any,
         api_key: Any,
         logging_obj: Any,
-        optional_params: dict,
+        optional_params: Mapping[str, Any],
         acompletion: Any = None,
-        litellm_params: dict | None = None,
+        litellm_params: Mapping[str, Any] | None = None,
         logger_fn: Any = None,
-        headers: dict | None = None,
+        headers: Mapping[str, Any] | None = None,
         timeout: Any = None,
         client: Any = None,
     ) -> ModelResponse:
@@ -297,7 +299,7 @@ class ChatCatalogLLM(CustomLLM):
         return _as_response(
             await litellm.acompletion(
                 model=inner_model,
-                messages=messages,
+                messages=list(messages),
                 api_base=rm.base_url,
                 api_key=rm.api_key(),
                 client=self._async_client(rm),
@@ -308,19 +310,19 @@ class ChatCatalogLLM(CustomLLM):
     def streaming(
         self,
         model: str,
-        messages: list,
+        messages: Sequence[Any],
         api_base: str,
-        custom_prompt_dict: dict,
+        custom_prompt_dict: Mapping[str, Any],
         model_response: ModelResponse,
         print_verbose: Any,
         encoding: Any,
         api_key: Any,
         logging_obj: Any,
-        optional_params: dict,
+        optional_params: Mapping[str, Any],
         acompletion: Any = None,
-        litellm_params: dict | None = None,
+        litellm_params: Mapping[str, Any] | None = None,
         logger_fn: Any = None,
-        headers: dict | None = None,
+        headers: Mapping[str, Any] | None = None,
         timeout: Any = None,
         client: Any = None,
     ) -> Iterator[GenericStreamingChunk]:
@@ -328,7 +330,7 @@ class ChatCatalogLLM(CustomLLM):
         response = _as_stream(
             litellm.completion(
                 model=inner_model,
-                messages=messages,
+                messages=list(messages),
                 api_base=rm.base_url,
                 api_key=rm.api_key(),
                 client=self._sync_client(rm),
@@ -342,19 +344,19 @@ class ChatCatalogLLM(CustomLLM):
     async def astreaming(  # ty: ignore[incompatible-method-override]
         self,
         model: str,
-        messages: list,
+        messages: Sequence[Any],
         api_base: str,
-        custom_prompt_dict: dict,
+        custom_prompt_dict: Mapping[str, Any],
         model_response: ModelResponse,
         print_verbose: Any,
         encoding: Any,
         api_key: Any,
         logging_obj: Any,
-        optional_params: dict,
+        optional_params: Mapping[str, Any],
         acompletion: Any = None,
-        litellm_params: dict | None = None,
+        litellm_params: Mapping[str, Any] | None = None,
         logger_fn: Any = None,
-        headers: dict | None = None,
+        headers: Mapping[str, Any] | None = None,
         timeout: Any = None,
         client: Any = None,
     ) -> AsyncIterator[GenericStreamingChunk]:
@@ -362,7 +364,7 @@ class ChatCatalogLLM(CustomLLM):
         response = _as_stream(
             await litellm.acompletion(
                 model=inner_model,
-                messages=messages,
+                messages=list(messages),
                 api_base=rm.base_url,
                 api_key=rm.api_key(),
                 client=self._async_client(rm),
