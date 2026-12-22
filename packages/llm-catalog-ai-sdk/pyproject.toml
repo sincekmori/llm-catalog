@@ -29,7 +29,7 @@ dependencies = [
     # the range deliberately. The extras pull in the official OpenAI and
     # Anthropic SDKs, which `ai` loads lazily for its direct providers.
     "ai[anthropic,openai]>=0.7.0,<0.10",
-    "httpx2>=2.12",
+    "httpx2>=2.18.1",
 ]
 
 [project.urls]

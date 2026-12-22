@@ -27,7 +27,7 @@ dependencies = [
 [project.optional-dependencies]
 # The `httpx2` flavour of GatewayTransport (llm_catalog.core.transport2), for
 # vendor SDKs that moved from httpx to httpx2 (openai>=3, anthropic>=1).
-httpx2 = ["httpx2>=2.7"]
+httpx2 = ["httpx2>=2.18.1"]
 
 [project.urls]
 Homepage = "https://github.com/sincekmori/llm-catalog"

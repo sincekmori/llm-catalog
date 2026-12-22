@@ -29,7 +29,7 @@ dependencies = [
     # to httpx2 in 2.32, and the SDKs it wraps (openai>=3, anthropic>=1) reject
     # or deprecate httpx clients, so this adapter only builds httpx2 clients.
     "pydantic-ai>=2.51",
-    "httpx2>=2.7",
+    "httpx2>=2.18.1",
 ]
 
 [project.urls]

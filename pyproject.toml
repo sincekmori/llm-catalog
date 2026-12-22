@@ -36,15 +36,15 @@ llm-catalog-core = { workspace = true }
 # --upgrade` so checks run against the latest dev libraries.
 [dependency-groups]
 dev = [
-    "ruff>=0.16.3",
-    "ty>=0.0.73",
+    "ruff>=0.17.8",
+    "ty>=1.5.0",
     "pytest>=9",
     "pytest-asyncio>=1.2",
     # Test-only: mocks the `httpx` requests LiteLLM sends (llm-catalog-litellm).
     "respx>=0.23",
     # Test-only: asserts the generated LiteLLM config (JSON) also parses as
     # YAML, the way LiteLLM's proxy loads it. The shipped packages use no YAML.
-    "pyyaml>=6.0",
+    "pyyaml>=6.0.5",
 ]
 
 [tool.ruff]
