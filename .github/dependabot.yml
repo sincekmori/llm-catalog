@@ -22,8 +22,11 @@ updates:
     cooldown:
       default-days: 1
     # These are libraries: a new release may raise an upper bound, but it must not
-    # raise the oldest version we still support.
-    versioning-strategy: widen
+    # raise the oldest version we still support. For ranges such as ">=0.7,<0.10"
+    # this value does that. `widen` would say it directly, but GitHub rejects the
+    # file when uv uses it
+    # (https://github.com/dependabot/dependabot-core/issues/15290).
+    versioning-strategy: increase-if-necessary
     # Our own packages come from the workspace, not from PyPI. Dependabot tries to
     # update them anyway, cannot, and marks the whole job as failed.
     ignore:
