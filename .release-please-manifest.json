@@ -1,6 +1,6 @@
 {
-  "packages/llm-catalog-core": "0.10.11",
-  "packages/llm-catalog-pydantic-ai": "0.7.1",
-  "packages/llm-catalog-ai-sdk": "0.2.3",
-  "packages/llm-catalog-litellm": "0.9.0"
+  "packages/llm-catalog-core": "0.10.12",
+  "packages/llm-catalog-pydantic-ai": "0.7.2",
+  "packages/llm-catalog-ai-sdk": "0.2.4",
+  "packages/llm-catalog-litellm": "0.9.1"
 }

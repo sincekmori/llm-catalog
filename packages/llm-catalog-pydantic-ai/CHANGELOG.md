@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.2](https://github.com/sincekmori/llm-catalog/compare/llm-catalog-pydantic-ai-v0.7.1...llm-catalog-pydantic-ai-v0.7.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* make requests time out as they do without a catalog: llm-catalog-pydantic-ai no longer cuts Google models off after 5 seconds (and now requires pydantic-ai 2.61), llm-catalog-litellm applies the caller's timeout and sends LiteLLM's retry after a connection error to the gateway path, and llm-catalog-core keeps the timeout when body_rewrite replaces a request body ([46efa77](https://github.com/sincekmori/llm-catalog/commit/46efa772cb2abb089741284900ec403caa1e56c8))
+
 ## [0.7.1](https://github.com/sincekmori/llm-catalog/compare/llm-catalog-pydantic-ai-v0.7.0...llm-catalog-pydantic-ai-v0.7.1) (2026-10-10)
 
 

@@ -1380,7 +1380,7 @@ wheels = [
 
 [[package]]
 name = "llm-catalog-ai-sdk"
-version = "0.2.3"
+version = "0.2.4"
 source = { editable = "packages/llm-catalog-ai-sdk" }
 dependencies = [
     { name = "ai", extra = ["anthropic", "openai"] },
@@ -1397,7 +1397,7 @@ requires-dist = [
 
 [[package]]
 name = "llm-catalog-core"
-version = "0.10.11"
+version = "0.10.12"
 source = { editable = "packages/llm-catalog-core" }
 dependencies = [
     { name = "httpx" },
@@ -1419,7 +1419,7 @@ provides-extras = ["httpx2"]
 
 [[package]]
 name = "llm-catalog-litellm"
-version = "0.9.0"
+version = "0.9.1"
 source = { editable = "packages/llm-catalog-litellm" }
 dependencies = [
     { name = "httpx" },
@@ -1436,7 +1436,7 @@ requires-dist = [
 
 [[package]]
 name = "llm-catalog-pydantic-ai"
-version = "0.7.1"
+version = "0.7.2"
 source = { editable = "packages/llm-catalog-pydantic-ai" }
 dependencies = [
     { name = "httpx2" },
