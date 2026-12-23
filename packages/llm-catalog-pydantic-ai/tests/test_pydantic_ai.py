@@ -13,6 +13,9 @@ from pydantic_ai import Agent, NativeOutput, PromptedOutput, ToolOutput
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+from pydantic_ai.providers.anthropic import AnthropicProvider
+from pydantic_ai.providers.google import GoogleProvider
+from pydantic_ai.providers.openai import OpenAIProvider
 
 from llm_catalog.core import Catalog
 from llm_catalog.core.errors import LLMCatalogError
@@ -209,6 +212,31 @@ async def test_gateway_headers_and_query_reach_the_wire(
     # {apiKey} resolved from EXAMPLEGW_API_KEY, overriding the SDK's own auth
     assert request.headers["authorization"] == "Bearer test-key"
     assert request.url.params.get("api-version") == "2026-01-01"
+
+
+# --- timeouts match the clients Pydantic AI builds itself ---------------------
+
+
+@pytest.mark.parametrize(
+    ("role", "provider"),
+    [
+        ("search", GoogleProvider),
+        ("reasoning", AnthropicProvider),
+        ("fast", OpenAIProvider),
+        ("respond", OpenAIProvider),
+    ],
+)
+async def test_request_timeouts(pac: PydanticAICatalog, wire, role, provider) -> None:
+    # Fails when a Pydantic AI release changes a timeout, so ours can follow.
+    own = provider(api_key="test-key")._own_http_client
+    await _run(pac.model_for_role(role))
+    assert wire.requests[0].extensions["timeout"] == own.timeout.as_dict()
+
+
+@pytest.mark.filterwarnings("error")
+def test_google_model_builds_without_warnings(pac: PydanticAICatalog) -> None:
+    # Pydantic AI warns about a client that still has httpx2's 5-second default.
+    pac.model_for_role("search")
 
 
 # --- direct providers hit the vendor endpoint (no rewrite) --------------------

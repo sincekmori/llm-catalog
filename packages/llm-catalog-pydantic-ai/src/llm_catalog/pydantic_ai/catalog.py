@@ -33,7 +33,7 @@ from pydantic_ai import (
     ToolOutput,
     WebSearchTool,
 )
-from pydantic_ai.models import Model
+from pydantic_ai.models import Model, create_async_httpx2_client
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
@@ -215,11 +215,14 @@ class PydanticAICatalog:
             '"anthropic", "openai", "openai-compatible", "google".'
         )
 
-    def _client(self, rm: ResolvedModel) -> httpx2.AsyncClient:
+    def _client(self, rm: ResolvedModel, **options: Any) -> httpx2.AsyncClient:
         """Build the httpx2 client; one transport serves both provider kinds.
 
         A gateway model gets the path rewrite; a direct model only the
         declarative headers/query (and the code-level hooks).
+
+        Pydantic AI's own factory builds the client (``options`` go to it), so
+        requests time out as they do without a catalog.
         """
         transport = GatewayTransport.for_model(
             self._transport_factory(),
@@ -227,12 +230,12 @@ class PydanticAICatalog:
             header_rewrite=self._header_rewrite,
             body_rewrite=self._body_rewrite,
         )
-        client = httpx2.AsyncClient(transport=transport)
+        client = create_async_httpx2_client(transport=transport, **options)
         self._clients.append(client)
         return client
 
-    def _provider_kwargs(self, rm: ResolvedModel) -> dict[str, Any]:
-        """Build the common Pydantic AI provider kwargs.
+    def _provider_kwargs(self, rm: ResolvedModel, **options: Any) -> dict[str, Any]:
+        """Build the common Pydantic AI provider kwargs; ``options`` are the client's.
 
         ``base_url``/``api_key`` are omitted when unset, so a direct provider
         falls back to the vendor SDK's own defaults (its endpoint, its key env
@@ -246,7 +249,7 @@ class PydanticAICatalog:
         if api_key is not None:
             kwargs["api_key"] = api_key
         # Opened last: a missing key env var must not leave a client behind.
-        kwargs["http_client"] = self._client(rm)
+        kwargs["http_client"] = self._client(rm, **options)
         return kwargs
 
     def _anthropic(
@@ -287,5 +290,9 @@ class PydanticAICatalog:
         # custom HTTP client/transport. If GatewayTransport turns out not to
         # take effect here, the fallback is to build a genai Client with the
         # transport wired in and pass it via GoogleProvider(client=...).
-        provider = GoogleProvider(**self._provider_kwargs(rm))
+        #
+        # The timeout is the one Pydantic AI gives the Google client it builds
+        # itself: long answers can take 20 minutes.
+        timeout = httpx2.Timeout(20 * 60, connect=5)
+        provider = GoogleProvider(**self._provider_kwargs(rm, timeout=timeout))
         return GoogleModel(rm.model_id, provider=provider, settings=settings)

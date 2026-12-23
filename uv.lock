@@ -1448,7 +1448,7 @@ dependencies = [
 requires-dist = [
     { name = "httpx2", specifier = ">=2.7" },
     { name = "llm-catalog-core", extras = ["httpx2"], editable = "packages/llm-catalog-core" },
-    { name = "pydantic-ai", specifier = ">=2.51" },
+    { name = "pydantic-ai", specifier = ">=2.61" },
 ]
 
 [[package]]
