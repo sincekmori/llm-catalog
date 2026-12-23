@@ -144,7 +144,14 @@ def _apply_body_rewrite(
     headers = http.Headers(
         [(k, v) for k, v in request.headers.raw if k.lower() != b"content-length"]
     )
-    return http.Request(request.method, request.url, headers=headers, content=new_body)
+    return http.Request(
+        request.method,
+        request.url,
+        headers=headers,
+        content=new_body,
+        # The timeout travels here; without it the request would never time out.
+        extensions=request.extensions,
+    )
 
 
 class RewriteMixin[InnerT, HeadersT, RequestT]:

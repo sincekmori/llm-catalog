@@ -204,34 +204,45 @@ class ChatCatalogLLM(CustomLLM):
     # SDK 3.x annotates ``http_client`` as ``httpx2`` only but accepts an
     # ``httpx`` client at runtime (the path LiteLLM itself relies on), hence
     # the ``ty: ignore`` below.
+    #
+    # ``timeout`` is the one LiteLLM resolved for this call. The inner call gets
+    # it too, but LiteLLM's Gemini code drops it for plain (not streaming) calls
+    # when it is handed a client, so the client has to carry it as well.
 
-    def _async_client(self, rm: ResolvedModel) -> AsyncHTTPHandler | AsyncOpenAI:
-        client = httpx.AsyncClient(
-            transport=GatewayTransport.for_model(
-                httpx.AsyncHTTPTransport(),
-                rm,
-                header_rewrite=self._header_rewrite,
-                body_rewrite=self._body_rewrite,
-            )
+    def _async_client(
+        self, rm: ResolvedModel, timeout: float | httpx.Timeout | None
+    ) -> AsyncHTTPHandler | AsyncOpenAI:
+        transport = GatewayTransport.for_model(
+            httpx.AsyncHTTPTransport(),
+            rm,
+            header_rewrite=self._header_rewrite,
+            body_rewrite=self._body_rewrite,
         )
         if _VENDOR_TO_LITELLM.get(rm.vendor) == "openai":
+            client = httpx.AsyncClient(transport=transport)
             return AsyncOpenAI(
                 api_key=rm.api_key(),
                 base_url=rm.base_url,
                 http_client=client,  # ty: ignore[invalid-argument-type]
             )
-        handler = AsyncHTTPHandler()
-        handler.client = client
-        return handler
+        # After a connection error the handler retries on a new client, which it
+        # builds around this transport. Redirects stay off, as with a plain httpx
+        # client: the transport would send every hop back to the gateway path.
+        return AsyncHTTPHandler(
+            timeout=timeout, transport=transport, follow_redirects=False
+        )
 
-    def _sync_client(self, rm: ResolvedModel) -> HTTPHandler | OpenAI:
+    def _sync_client(
+        self, rm: ResolvedModel, timeout: float | httpx.Timeout | None
+    ) -> HTTPHandler | OpenAI:
         client = httpx.Client(
             transport=GatewayTransportSync.for_model(
                 httpx.HTTPTransport(),
                 rm,
                 header_rewrite=self._header_rewrite,
                 body_rewrite=self._body_rewrite,
-            )
+            ),
+            timeout=timeout,
         )
         if _VENDOR_TO_LITELLM.get(rm.vendor) == "openai":
             return OpenAI(
@@ -271,7 +282,8 @@ class ChatCatalogLLM(CustomLLM):
                 messages=list(messages),
                 api_base=rm.base_url,
                 api_key=rm.api_key(),
-                client=self._sync_client(rm),
+                client=self._sync_client(rm, timeout),
+                timeout=timeout,
                 **params,
             )
         )
@@ -302,7 +314,8 @@ class ChatCatalogLLM(CustomLLM):
                 messages=list(messages),
                 api_base=rm.base_url,
                 api_key=rm.api_key(),
-                client=self._async_client(rm),
+                client=self._async_client(rm, timeout),
+                timeout=timeout,
                 **params,
             )
         )
@@ -333,7 +346,8 @@ class ChatCatalogLLM(CustomLLM):
                 messages=list(messages),
                 api_base=rm.base_url,
                 api_key=rm.api_key(),
-                client=self._sync_client(rm),
+                client=self._sync_client(rm, timeout),
+                timeout=timeout,
                 stream=True,
                 **_stream_params(rm, params),
             )
@@ -367,7 +381,8 @@ class ChatCatalogLLM(CustomLLM):
                 messages=list(messages),
                 api_base=rm.base_url,
                 api_key=rm.api_key(),
-                client=self._async_client(rm),
+                client=self._async_client(rm, timeout),
+                timeout=timeout,
                 stream=True,
                 **_stream_params(rm, params),
             )

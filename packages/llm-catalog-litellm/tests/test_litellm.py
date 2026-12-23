@@ -1,7 +1,11 @@
 # Copyright 2026 Shinsuke Mori
 # SPDX-License-Identifier: Apache-2.0
 """LiteLLM adapter: in-process register(), OpenAI-form responses, model
-resolution, and self-resolution (no gateway details in litellm_params)."""
+resolution, self-resolution (no gateway details in litellm_params), and that
+timeouts and retries reach the gateway."""
+
+import contextlib
+from typing import Any
 
 import httpx
 import litellm
@@ -142,6 +146,55 @@ async def test_include_usage_adds_stream_options(registered, config_dict) -> Non
     assert "stream_options" not in json.loads(plain.calls[0].request.content)
 
 
+# --- timeouts and retries -----------------------------------------------------
+
+
+@pytest.mark.parametrize("seconds", [None, 7])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("model", ["light-anthropic", "light-openai", "search-google"])
+async def test_timeout_reaches_the_gateway(registered, model, stream, seconds) -> None:
+    # LiteLLM applies the timeout in a different place for each vendor, plain or
+    # streaming, sync or async.
+    kwargs: dict[str, Any] = {
+        "model": f"examplegw/{model}",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": stream,
+        "timeout": seconds,
+    }
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.route(host="gateway.example.invalid").respond(400)
+        # The mock's 400 ends each call; only the outgoing requests matter. Some
+        # vendors send theirs on the first read of the stream.
+        with contextlib.suppress(Exception):
+            resp = litellm.completion(**kwargs)
+            if isinstance(resp, CustomStreamWrapper):
+                list(resp)
+        with contextlib.suppress(Exception):
+            resp = await litellm.acompletion(**kwargs)
+            if isinstance(resp, CustomStreamWrapper):
+                async for _ in resp:
+                    pass
+    reads = [call.request.extensions["timeout"]["read"] for call in route.calls]
+    # [sync, async]; 600 is LiteLLM's default when the caller sets none.
+    assert reads == [seconds or 600] * 2
+
+
+async def test_retry_after_a_connection_error_is_rewritten(registered) -> None:
+    # LiteLLM's async handler retries once, on a new client that it builds itself.
+    with respx.mock as mock:
+        route = mock.post(f"{BASE}/anthropic/light-anthropic").mock(
+            side_effect=[
+                httpx.ConnectError("refused"),
+                httpx.Response(200, json=_ANTHROPIC_RESP),
+            ]
+        )
+        await litellm.acompletion(
+            model="examplegw/light-anthropic",
+            messages=[{"role": "user", "content": "hi"}],
+        )
+    assert route.call_count == 2
+
+
 def test_resolves_role_and_provider_model_key(registered) -> None:
     # A non-role model id under the provider must also resolve.
     with respx.mock(assert_all_called=False) as mock:
@@ -237,7 +290,7 @@ def test_rewrite_hooks_reach_the_wire(config_dict) -> None:
         route = mock.post(f"{BASE}/anthropic/light-anthropic").mock(
             return_value=httpx.Response(200, json=_ANTHROPIC_RESP)
         )
-        http = h._sync_client(rm)
+        http = h._sync_client(rm, timeout=600)
         assert isinstance(http, HTTPHandler)  # anthropic backend -> HTTPHandler
         http.client.post(f"{BASE}/v1/messages", json={"model": "light-anthropic"})
     assert route.called

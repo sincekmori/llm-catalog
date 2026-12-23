@@ -232,6 +232,17 @@ async def test_body_rewrite_replaces_body_and_content_length(lib) -> None:
     assert seen[0].headers["content-length"] == str(len(seen[0].content))
 
 
+async def test_body_rewrite_keeps_the_timeout(lib) -> None:
+    # The timeout travels in the request's extensions: a rebuilt request that
+    # lacks them never times out.
+    seen, inner = _capturer(lib.http)
+    transport = lib.GatewayTransport(inner, body_rewrite=lambda _request: b"{}")
+    async with lib.http.AsyncClient(transport=transport, timeout=7) as client:
+        await client.post(f"{BASE}/v1/messages", json={"model": "m"})
+    assert seen[0].content == b"{}"
+    assert seen[0].extensions["timeout"]["read"] == 7
+
+
 async def test_body_rewrite_sees_the_rewritten_url(lib) -> None:
     # The hook runs after the URL rewrite so it can target gateway paths.
     _, inner = _capturer(lib.http)

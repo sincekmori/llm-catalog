@@ -14,7 +14,9 @@ import contextlib
 import json
 
 import ai
+import anthropic
 import httpx2
+import openai
 import pytest
 from ai.providers.anthropic import AnthropicMessagesProtocol
 from ai.providers.openai import OpenAIChatCompletionsProtocol, OpenAIResponsesProtocol
@@ -253,6 +255,18 @@ async def test_gateway_headers_and_query_reach_the_wire(
     # {apiKey} resolved from EXAMPLEGW_API_KEY, on top of the SDK's own auth
     assert request.headers["authorization"] == "Bearer test-key"
     assert request.url.params.get("api-version") == "2026-01-01"
+
+
+async def test_requests_get_the_sdks_own_timeout(config_dict: dict, wire) -> None:
+    # The catalog sets no timeout on its client: both SDKs read httpx2's
+    # 5-second default as "not set" and send their own default instead.
+    async with AISDKCatalog(config_dict, transport_factory=wire.transport) as cat:
+        await _send(cat.model_for_role("reasoning"))  # anthropic
+        await _send(cat.model_for_role("fast"))  # openai
+    assert [request.extensions["timeout"] for request in wire.requests] == [
+        anthropic.DEFAULT_TIMEOUT.as_dict(),
+        openai.DEFAULT_TIMEOUT.as_dict(),
+    ]
 
 
 # --- direct providers hit the vendor endpoint (no rewrite) --------------------

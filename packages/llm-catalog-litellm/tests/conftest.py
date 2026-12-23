@@ -36,6 +36,10 @@ def config_dict() -> dict[str, Any]:
                             "vendor": "openai",
                             "pathTemplate": "gpt/{slug}",
                         },
+                        "google": {
+                            "vendor": "google",
+                            "pathTemplate": "gemini/{slug}:{action}",
+                        },
                     },
                 },
                 "models": [
@@ -46,6 +50,7 @@ def config_dict() -> dict[str, Any]:
                         "slug": "oai-light",
                         "api": "chat",
                     },
+                    {"id": "search-google", "backend": "google"},
                 ],
             },
             {
