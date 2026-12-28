@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.8.0](https://github.com/sincekmori/llm-catalog/compare/llm-catalog-pydantic-ai-v0.7.2...llm-catalog-pydantic-ai-v0.8.0) (2026-12-28)
+
+
+### ⚠ BREAKING CHANGES
+
+* read the config of ai-sdk-catalog 0.15 by the same rules, so that one file gives the same models and the same URLs in both languages, ask for a model by role or by address with one method in every adapter, and take the price table from ai-sdk-utils as one JSON file refreshed and released without a manual step
+
+### Features
+
+* read the config of ai-sdk-catalog 0.15 by the same rules, so that one file gives the same models and the same URLs in both languages, ask for a model by role or by address with one method in every adapter, and take the price table from ai-sdk-utils as one JSON file refreshed and released without a manual step ([d2e71b8](https://github.com/sincekmori/llm-catalog/commit/d2e71b8563dbff33f29754d9f05d1575ed3473b0))
+
 ## [0.7.2](https://github.com/sincekmori/llm-catalog/compare/llm-catalog-pydantic-ai-v0.7.1...llm-catalog-pydantic-ai-v0.7.2) (2026-12-23)
 
 
