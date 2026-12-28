@@ -2,37 +2,31 @@
 # SPDX-License-Identifier: Apache-2.0
 """The request rewrite shared by the ``httpx`` and ``httpx2`` transports.
 
-Each vendor SDK (anthropic / openai / google-genai / ...) builds its own fixed
-request path (``/v1/messages``, ``/chat/completions``,
-``/v1beta/models/{m}:{action}``). A gateway instead expects a ``path_template``
-such as ``anthropic/{slug}``.
+A gateway lays out its URLs its own way, and a config says how (``path``,
+``methods``, ``query``). The rule is the one of ``ai-sdk-catalog``, so one
+config gives one URL in both languages:
 
-A ``GatewayTransport`` sits in the vendor SDK's HTTP client and rewrites each
-outgoing request's path to the gateway's, leaving everything else (method,
-body, query string) intact. It also injects the config-declared transport
-extras — extra request ``headers`` (same-name wins over the SDK's own) and
-``query`` parameters appended to the final URL — mirroring ai-sdk-catalog's
-``headers``/``query``. It lives in *core* so every adapter reuses the exact same
-behaviour.
+* A ``path`` such as ``"openai/{model}"`` is the model's place below the
+  gateway's base URL, and the vendor's own path follows it:
+  ``.../openai/gpt-6-astra/chat/completions``. The vendor's SDK is simply
+  given that place as its base URL
+  (:attr:`~llm_catalog.core.ResolvedModel.sdk_base_url`).
+* A ``path`` with ``{method}``, such as ``"google/{model}:{method}"``, is for
+  a vendor whose own URLs end in ``{model}:{method}``. It replaces the
+  vendor's path: ``.../google/gemini-3.8-flash:generateContent``. ``methods``
+  gives the gateway's names for the vendor's methods.
+* ``query`` parameters are set on every request to the gateway.
 
-Path rewriting is optional: with no ``path_template`` the transport only
-applies headers/query and the rewrite hooks — that is what the adapters use for
-**direct** providers, whose vendor SDK already builds the right URL.
+A ``GatewayTransport`` sits in the vendor SDK's HTTP client and does the part
+an SDK cannot be configured to do. Nothing in a request is parsed: only its
+URL and headers change, and only for a request to the gateway. The config's
+``headers`` are set on top of the SDK's own.
 
-Slug source
------------
-The ``{slug}`` placeholder is filled from, in order:
-
-* an explicit ``slug`` passed to the transport (what the adapters do — they know
-  the resolved model's slug, which may differ from the model id carried in the
-  request), or
-* the model identifier extracted from the request itself (the URL for
-  ``google``, whose model travels in the path; the body ``model`` field for
-  every other vendor) when no explicit slug is given.
-
-Extraction is what keeps the transport generic and is exercised directly by the
-tests; the explicit-slug path is what lets a configured ``slug`` differ from the
-model id sent upstream in the body.
+One more thing differs between the languages. A config's ``baseURL`` is the
+root the TypeScript SDKs take, which includes the API version
+(``https://api.anthropic.com/v1``). Some Python SDKs add that version
+themselves (``/v1/messages``), so the transport takes the SDK's own root out
+of the path again (``sdk_root``; see :data:`SDK_ROOTS`).
 
 Two HTTP libraries
 ------------------
@@ -47,82 +41,70 @@ precise types, and :attr:`RewriteMixin._http` hands the rewrite the imported
 module. Inside this module requests and the library handle are typed ``Any``.
 """
 
-import json
 import re
 from collections.abc import Callable
 from typing import Any, ClassVar, Self
+from urllib.parse import parse_qsl, urlencode
 
-from .resolve import ResolvedModel
+from .resolve import NO_KEY, ResolvedModel, place
 
-__all__ = ["RewriteMixin"]
+__all__ = ["SDK_ROOTS", "RewriteMixin", "moved"]
 
-# Matches the model id and operation in a google-genai URL path, e.g.
-# "/v1beta/models/gemini-3.8-flash:streamGenerateContent".
-_GOOGLE_PATH = re.compile(r"/models/(?P<model>[^:/]+):(?P<action>[A-Za-z]+)")
+# What the vendor's official Python SDK puts between its base URL and its
+# paths, where the TypeScript SDK keeps it in the base URL. A vendor not
+# listed adds nothing (OpenAI's base URL ends in "/v1" in both languages).
+SDK_ROOTS: dict[str, str] = {"anthropic": "/v1", "google": "/v1beta"}
 
+# What a header holds that carries the stand-in for "no key" (see NO_KEY).
+_NO_KEY_VALUES = {NO_KEY, f"Bearer {NO_KEY}"}
 
-def _extract_slug_action(
-    http: Any, request: Any, vendor: str
-) -> tuple[str | None, str | None]:
-    """Pull ``(slug, action)`` out of a request for the given vendor.
-
-    For ``google`` the model and operation live in the URL; for every other
-    vendor the model travels in the JSON request body. Returns ``(None, None)``
-    when nothing can be extracted (the caller then falls back to the configured
-    slug, or leaves the request unrewritten).
-    """
-    if vendor == "google":
-        match = _GOOGLE_PATH.search(request.url.path)
-        if match is None:
-            return None, None
-        return match.group("model"), match.group("action")
-
-    try:
-        raw = request.content
-    except http.RequestNotRead:  # streaming body not materialised — uncommon here
-        return None, None
-    if not raw:
-        return None, None
-    try:
-        body = json.loads(raw)
-    except ValueError:  # JSONDecodeError and UnicodeDecodeError both subclass it
-        return None, None
-    model = body.get("model") if isinstance(body, dict) else None
-    return (model if isinstance(model, str) and model else None), None
+# A URL that ends in ":{method}", as Google's do, with what follows the path.
+_METHOD_URL = re.compile(r"^(?P<head>[^?#]*):(?P<method>\w+)(?P<rest>(?:[?#].*)?)$")
 
 
-def _build_url(
-    http: Any,
-    request: Any,
+def _with_query(url: str, query: dict[str, str]) -> str:
+    """Set query parameters on a URL, replacing the ones it already has."""
+    location, _, stated = url.partition("?")
+    kept = [
+        (name, value)
+        for name, value in parse_qsl(stated, keep_blank_values=True)
+        if name not in query
+    ]
+    return f"{location}?{urlencode([*kept, *query.items()])}"
+
+
+def moved(
+    url: str,
     *,
     base_url: str,
-    path_template: str,
-    action_map: dict[str, str],
-    vendor: str,
-    slug: str | None,
-) -> Any:
-    """Compute the rewritten gateway URL, or ``None`` to leave the request as-is."""
-    if slug is not None and vendor != "google":
-        # The body would only yield a slug, and the configured one wins anyway:
-        # skip parsing a potentially large payload on every request.
-        final_slug, action = slug, None
-    else:
-        extracted_slug, action = _extract_slug_action(http, request, vendor)
-        final_slug = slug if slug is not None else extracted_slug
-    if final_slug is None:
-        # Nothing to substitute — don't touch the request.
-        return None
+    sdk_base_url: str | None = None,
+    sdk_root: str | None = None,
+    path: str | None = None,
+    methods: dict[str, str] | None = None,
+    sdk_id: str | None = None,
+    slug: str | None = None,
+    query: dict[str, str] | None = None,
+) -> str:
+    """Return the URL a request goes to on the gateway, given the SDK's own.
 
-    mapped_action = action_map.get(action, action) if action is not None else ""
-    new_path = path_template.format(slug=final_slug, action=mapped_action)
-
-    base = base_url.rstrip("/")
-    path = new_path.lstrip("/")
-    # Plain concatenation (not URL.join) so a gateway base path like
-    # ".../base" is preserved rather than treated as a sibling to replace.
-    url = http.URL(f"{base}/{path}")
-    # Re-attach the original query string (e.g. google's ?alt=sse).
-    return url.copy_merge_params(request.url.params)
+    A URL that is not below ``base_url`` is returned as it is: a vendor's SDK
+    sends other requests through the same client (it downloads a file from a
+    URL, say), and those go out untouched.
+    """
+    if not url.startswith(f"{base_url}/"):
+        return url
+    # The API version the Python SDK added is already in the config's base URL.
+    root = f"{sdk_base_url or base_url}{sdk_root or ''}"
+    if sdk_root and (url == root or url[len(root) : len(root) + 1] in {"/", "?"}):
+        url = f"{sdk_base_url or base_url}{url[len(root) :]}"
+    # A path with "{method}" replaces the vendor's own, for a request whose URL
+    # ends in "/{model}:{method}". Anything else the SDK sends is passed on.
+    if path is not None and "{method}" in path and sdk_id is not None:
+        found = _METHOD_URL.match(url)
+        if found is not None and found.group("head").endswith(f"/{sdk_id}"):
+            method = (methods or {}).get(found.group("method"), found.group("method"))
+            url = place(base_url, path, slug or sdk_id, method) + found.group("rest")
+    return _with_query(url, query) if query else url
 
 
 def _apply_body_rewrite(
@@ -168,10 +150,13 @@ class RewriteMixin[InnerT, HeadersT, RequestT]:
     def __init__(
         self,
         inner: InnerT,
+        *,
         base_url: str | None = None,
-        path_template: str | None = None,
-        vendor: str | None = None,
-        action_map: dict[str, str] | None = None,
+        sdk_base_url: str | None = None,
+        sdk_root: str | None = None,
+        path: str | None = None,
+        methods: dict[str, str] | None = None,
+        sdk_id: str | None = None,
         slug: str | None = None,
         headers: dict[str, str] | None = None,
         query: dict[str, str] | None = None,
@@ -179,10 +164,12 @@ class RewriteMixin[InnerT, HeadersT, RequestT]:
         body_rewrite: Callable[[RequestT], bytes | None] | None = None,
     ) -> None:
         self.inner = inner
-        self.base_url = base_url
-        self.path_template = path_template
-        self.vendor = vendor
-        self.action_map = action_map or {}
+        self.base_url = None if base_url is None else base_url.rstrip("/")
+        self.sdk_base_url = None if sdk_base_url is None else sdk_base_url.rstrip("/")
+        self.sdk_root = sdk_root
+        self.path = path
+        self.methods = methods or {}
+        self.sdk_id = sdk_id
         self.slug = slug
         self.headers = headers or {}
         self.query = query or {}
@@ -195,55 +182,61 @@ class RewriteMixin[InnerT, HeadersT, RequestT]:
         inner: InnerT,
         model: ResolvedModel,
         *,
+        sdk_root: str | None = None,
         header_rewrite: Callable[[HeadersT], None] | None = None,
         body_rewrite: Callable[[RequestT], bytes | None] | None = None,
     ) -> Self:
         """Build the transport for a resolved model.
 
-        A gateway model gets the path rewrite; a direct model
-        (``path_template`` is ``None``) only the declarative headers/query and
-        the code-level hooks. Header values are resolved here, so this reads
-        the environment (see :meth:`ResolvedModel.resolved_headers`).
+        Give the vendor's SDK :attr:`~llm_catalog.core.ResolvedModel.sdk_base_url`
+        as its base URL and :attr:`~llm_catalog.core.ResolvedModel.sdk_api_key`
+        as its key; the transport does the rest. ``sdk_root`` is what
+        that SDK puts between its base URL and its paths; left out, it is the
+        official Python SDK's for the model's vendor (:data:`SDK_ROOTS`). Pass
+        an empty string for an SDK that adds nothing.
         """
         return cls(
             inner,
             base_url=model.base_url,
-            path_template=model.path_template,
-            vendor=model.vendor,
-            action_map=model.action_map,
+            sdk_base_url=model.sdk_base_url,
+            sdk_root=SDK_ROOTS.get(model.vendor) if sdk_root is None else sdk_root,
+            path=model.path,
+            methods=model.methods,
+            sdk_id=model.sdk_id,
             slug=model.slug,
-            headers=model.resolved_headers(),
+            headers=model.headers,
             query=model.query,
             header_rewrite=header_rewrite,
             body_rewrite=body_rewrite,
         )
 
     def _rewrite(self, request: Any) -> Any:
-        # 1. Path rewrite to the gateway layout (gateway providers only).
-        if (
-            self.base_url is not None
-            and self.path_template is not None
-            and self.vendor is not None
-        ):
-            new_url = _build_url(
-                self._http,
-                request,
+        # 1. The gateway's layout: only the URL of a request to it changes.
+        if self.base_url is not None:
+            url = str(request.url)
+            target = moved(
+                url,
                 base_url=self.base_url,
-                path_template=self.path_template,
-                action_map=self.action_map,
-                vendor=self.vendor,
+                sdk_base_url=self.sdk_base_url,
+                sdk_root=self.sdk_root,
+                path=self.path,
+                methods=self.methods,
+                sdk_id=self.sdk_id,
                 slug=self.slug,
+                query=self.query,
             )
-            if new_url is not None:
-                request.url = new_url
-        # 2. Config-declared query params land on the final URL (a parameter
-        #    already present is overridden, so the config value wins).
-        if self.query:
-            request.url = request.url.copy_merge_params(self.query)
-        # 3. Config-declared headers win over the vendor SDK's own.
+            if target != url:
+                request.url = self._http.URL(target)
+        # 2. An endpoint with no key gets none: the stand-in goes. Then the
+        #    config's headers win over the vendor SDK's own.
+        carriers = [
+            name for name, value in request.headers.items() if value in _NO_KEY_VALUES
+        ]
+        for name in carriers:
+            del request.headers[name]
         for name, value in self.headers.items():
             request.headers[name] = value
-        # 4. Code-level escape hatches run last, seeing the final request.
+        # 3. Code-level escape hatches run last, seeing the final request.
         if self.header_rewrite is not None:
             self.header_rewrite(request.headers)
         if self.body_rewrite is not None:

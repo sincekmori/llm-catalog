@@ -1,13 +1,12 @@
 # Copyright 2026 Shinsuke Mori
 # SPDX-License-Identifier: Apache-2.0
-"""The runtime-agnostic resolution entry point.
+"""The catalog: everything a config describes, asked for by role or by address.
 
-:class:`Catalog` is the centre of ``llm-catalog-core``. It validates its own
-input — hand it the mapping you parsed from JSON (or a ready
-:class:`CatalogConfig`) — and does **resolution only**: role/key ->
-:class:`ResolvedModel`. It returns no Pydantic AI / LiteLLM objects (those live
-in the adapter distributions), so importing it pulls in neither runtime, and it
-never touches the filesystem:
+:class:`Catalog` validates its input (hand it the mapping you parsed from
+JSON) and answers two questions about a model: what the config says about it
+(:meth:`Catalog.describe`), and what it takes to call it
+(:meth:`Catalog.resolve`). It returns no objects of any runtime (those are
+built by the adapter distributions) and never touches the filesystem:
 
     import json
     from pathlib import Path
@@ -15,77 +14,70 @@ never touches the filesystem:
 
     config = json.loads(Path("ai-sdk-catalog.json").read_text(encoding="utf-8"))
     catalog = Catalog(config)
+    catalog.describe("fast")                # a role
+    catalog.describe("openai:gpt-6-astra")  # an address
 """
 
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from pydantic import ValidationError
 
 from .config import (
-    GATEWAY_DEFAULT_API_KEY_ENV,
     CatalogConfig,
-    ModelEntry,
-    ModelSettings,
-    Provider,
+    Served,
+    follow,
     format_validation_error,
-    parse_role_ref,
-    vendor_block_of,
+    is_address,
+    merge,
+    named_models,
+    spelled_out,
 )
-from .costs import default_cost_of
+from .costs import default_cost
+from .env import ENV_FIELDS, Lookup, fill_env, lookup_of
 from .errors import ConfigError, ResolutionError
-from .resolve import ResolvedModel
+from .resolve import ModelInfo, ResolvedModel
 
 __all__ = ["Catalog"]
 
+# Text that can stand in a URL path as it is: only the characters a path
+# segment may hold unescaped (RFC 3986 `pchar`) and "/".
+_PATH_TEXT = re.compile(r"^[\w\-.~!$&'()*+,;=:@/]+$", re.ASCII)
 
-def _settings_dict(settings: ModelSettings | None) -> dict[str, Any]:
-    return {} if settings is None else settings.as_dict()
 
-
-def _merge_settings(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
-    """Merge call settings, override winning for scalar fields.
-
-    ``providerOptions`` is merged per provider namespace so a model can add or
-    override individual options without dropping the provider-level ones
-    (mirroring ai-sdk-catalog's merge).
-    """
-    merged = {**base, **override}
-    base_po = base.get("providerOptions")
-    override_po = override.get("providerOptions")
-    if isinstance(base_po, dict) and isinstance(override_po, dict):
-        po: dict[str, Any] = dict(base_po)
-        for ns, opts in override_po.items():
-            existing = po.get(ns)
-            if isinstance(existing, dict) and isinstance(opts, dict):
-                po[ns] = {**existing, **opts}
-            else:
-                po[ns] = opts
-        merged["providerOptions"] = po
-    return merged
+def _is_path_text(name: str) -> bool:
+    """Whether a name cannot point a URL anywhere but below its place."""
+    return _PATH_TEXT.match(name) is not None and not any(
+        part in {".", ".."} for part in name.split("/")
+    )
 
 
 class Catalog:
-    """Resolves roles and ``provider:model`` keys to :class:`ResolvedModel`.
+    """Everything a config describes, asked for by role or by address.
 
-    The constructor validates its input itself: pass the plain mapping you
-    parsed from JSON (or built in code) and invalid input raises
-    :class:`ConfigError` with a readable issue list. A ready
-    :class:`CatalogConfig` passes through as-is.
+    The constructor validates its input: pass the plain mapping you parsed
+    from JSON (or built in code) and invalid input raises :class:`ConfigError`
+    with every complaint and where it is. A ready :class:`CatalogConfig`
+    passes through as it is.
 
-    ``required_roles`` names the roles the app depends on (mirroring
-    ai-sdk-catalog's ``requiredRoles``): construction raises
-    :class:`ConfigError` when the config's ``roles`` lack any of them, so a
-    missing assignment fails at startup instead of at the first lookup deep
-    inside the app. The config may define more roles than declared (for other
-    consumers of the same file). Omitted, lookups stay checked at resolve
-    time only.
+    Nothing else happens until a model is asked for: no key is read. So a
+    config may hold providers this app never uses, whose key it lacks.
+
+    ``env`` finds the value of a ``{env:NAME}`` in the config: a function, or
+    a mapping. Default: the environment variable of that name. It is asked
+    each time a model is resolved.
+
+    ``required_roles`` names the roles the app depends on. A config that
+    lacks one is refused at once, instead of at the first lookup deep inside
+    the app. The config may define more roles than that.
     """
 
     def __init__(
         self,
         config: CatalogConfig | Mapping[str, Any],
         *,
+        env: Lookup | Mapping[str, str] | None = None,
         required_roles: Sequence[str] | None = None,
     ) -> None:
         if not isinstance(config, CatalogConfig):
@@ -93,7 +85,8 @@ class Catalog:
                 config = CatalogConfig.model_validate(dict(config))
             except ValidationError as exc:
                 raise ConfigError(format_validation_error(exc)) from exc
-        missing = [r for r in required_roles or [] if r not in config.roles]
+        roles = config.roles or {}
+        missing = [role for role in required_roles or [] if role not in roles]
         if missing:
             raise ConfigError(
                 "Config roles are missing "
@@ -101,118 +94,138 @@ class Catalog:
                 + ' required by Catalog\'s "required_roles".'
             )
         self._config = config
-        self._providers: dict[str, Provider] = {p.id: p for p in config.providers}
+        self._env = lookup_of(env)
 
     @property
     def config(self) -> CatalogConfig:
-        """The validated underlying config."""
+        """The validated config."""
         return self._config
 
-    @property
+    def providers(self) -> list[str]:
+        """Return the names of the config's providers."""
+        return list(self._config.providers)
+
     def roles(self) -> list[str]:
-        """The names of every defined role."""
-        return list(self._config.roles)
+        """Return the names of the config's roles."""
+        return list(self._config.roles or {})
 
-    def resolve_role(self, role: str) -> ResolvedModel:
-        """Resolve a role name to a :class:`ResolvedModel`."""
-        ref = self._config.roles.get(role)
-        if ref is None:
-            raise ResolutionError(
-                f'Unknown role "{role}". Defined roles: {sorted(self._config.roles)}.'
-            )
-        target = parse_role_ref(ref)
-        return self._resolve(target.provider, target.model)
+    def configured_models(self, provider: str | None = None) -> list[str]:
+        """Return the addresses of the models the config names.
 
-    def resolve_key(self, key: str) -> ResolvedModel:
-        """Resolve a ``"provider:model_id"`` key to a :class:`ResolvedModel`."""
-        provider_id, sep, model_id = key.partition(":")
-        if not sep:
-            raise ResolutionError(
-                f'Invalid model key "{key}"; expected "provider:model_id".'
-            )
-        return self._resolve(provider_id, model_id)
-
-    def meta_for_role(self, role: str) -> ResolvedModel:
-        """Alias of :meth:`resolve_role`, named for capability/metadata lookups."""
-        return self.resolve_role(role)
-
-    def _resolve(self, provider_id: str, model_id: str) -> ResolvedModel:
-        provider = self._providers.get(provider_id)
+        Of one provider or of all: the ones listed under ``models``, then the
+        ones only a role points at. A model needs no naming to be used, so
+        this is not all a provider serves.
+        """
+        if provider is not None and provider not in self._config.providers:
+            raise ResolutionError(f'No provider "{provider}".')
+        keys = named_models(self._config)
         if provider is None:
-            raise ResolutionError(f'Unknown provider "{provider_id}".')
+            return keys
+        return [key for key in keys if key.startswith(f"{provider}:")]
 
-        model = _find_model(provider, model_id)
-        if model is None:
+    def describe(self, model_id: str) -> ModelInfo:
+        """Return what the config says about the model behind a role or an address.
+
+        The environment is not read: a model whose key is not there can still
+        be described.
+        """
+        return self._find(model_id)[0]
+
+    def resolve(self, model_id: str) -> ResolvedModel:
+        """Return what it takes to call the model behind a role or an address.
+
+        Every ``{env:NAME}`` of its provider is filled in here, so this raises
+        :class:`ResolutionError` when a value is not there.
+        """
+        info, found = self._find(model_id)
+        fields = found.fields
+
+        def missing(name: str) -> str:
             raise ResolutionError(
-                f'Unknown model "{model_id}" in provider "{provider_id}".'
+                f'Provider "{info.provider}" needs "{name}", but no value was '
+                "found for it."
             )
 
-        # provider defaults first, then model settings win on conflict.
-        settings = _merge_settings(
-            _settings_dict(provider.settings), _settings_dict(model.settings)
+        stated = fields.model_dump(by_alias=True, exclude_none=True)
+        filled = fill_env(
+            {key: stated[key] for key in ENV_FIELDS if key in stated},
+            self._env,
+            missing,
         )
-
-        # An explicit config cost wins; otherwise the embedded models.dev
-        # sheet for the model's vendor and id (None when neither knows it).
-        cost = (
-            model.cost if model.cost is not None else default_cost_of(provider, model)
-        )
-
-        if provider.gateway is not None:
-            gateway = provider.gateway
-            if model.backend is None:  # config validation guarantees it is set
-                raise ResolutionError(
-                    f'Model "{model_id}" in gateway provider "{provider_id}" '
-                    'has no "backend".'
-                )
-            backend = gateway.backends[model.backend]
-            return ResolvedModel(
-                kind="gateway",
-                provider_id=provider.id,
-                model_id=model.id,
-                vendor=backend.vendor,
-                api=model.api,
-                base_url=gateway.base_url,
-                api_key_config=gateway.api_key,
-                default_api_key_env=GATEWAY_DEFAULT_API_KEY_ENV,
-                name=backend.name,
-                supports_structured_outputs=backend.supports_structured_outputs,
-                include_usage=backend.include_usage,
-                backend=model.backend,
-                slug=model.slug or model.id,
-                path_template=backend.path_template,
-                action_map=dict(backend.action_map or {}),
-                # gateway-level extras apply to every backend; the backend's own
-                # entries are merged on top (backend wins per name).
-                headers={**(gateway.headers or {}), **(backend.headers or {})},
-                query={**(gateway.query or {}), **(backend.query or {})},
-                settings=settings,
-                capabilities=model.capabilities,
-                cost=cost,
+        base_url = filled.get("baseURL")
+        if base_url is not None:
+            base_url = base_url.rstrip("/")
+        if fields.path is not None and not (
+            _is_path_text(info.sdk_id) and _is_path_text(info.slug)
+        ):
+            raise ResolutionError(
+                f'Cannot route model "{info.key}": its id and its name on the '
+                "gateway must be plain URL path text."
             )
-
-        block = vendor_block_of(provider)
+        # An endpoint of its own with no key gets an empty key.
+        api_key = filled.get("apiKey", None if base_url is None else "")
         return ResolvedModel(
-            kind="direct",
-            provider_id=provider.id,
-            model_id=model.id,
-            vendor=(block.id if block is not None else None) or provider.id,
-            api=model.api,
-            base_url=block.base_url if block is not None else None,
-            api_key_config=block.api_key if block is not None else None,
-            default_api_key_env=None,  # the vendor SDK's own default applies
-            name=block.name if block is not None else None,
-            supports_structured_outputs=(
-                block.supports_structured_outputs if block is not None else None
-            ),
-            include_usage=block.include_usage if block is not None else None,
-            headers=dict(block.headers or {}) if block is not None else {},
-            query=dict(block.query or {}) if block is not None else {},
-            settings=settings,
-            capabilities=model.capabilities,
-            cost=cost,
+            key=info.key,
+            provider=info.provider,
+            model=info.model,
+            route=info.route,
+            vendor=info.vendor,
+            sdk_id=info.sdk_id,
+            slug=info.slug,
+            api=info.api,
+            settings=info.settings,
+            cost=info.cost,
+            capabilities=info.capabilities,
+            base_url=base_url,
+            api_key=api_key,
+            headers=filled.get("headers", {}),
+            path=fields.path,
+            methods=dict(fields.methods or {}),
+            query=filled.get("query", {}),
+            options=filled.get("options", {}),
         )
 
-
-def _find_model(provider: Provider, model_id: str) -> ModelEntry | None:
-    return next((m for m in provider.models if m.id == model_id), None)
+    def _find(self, model_id: str) -> tuple[ModelInfo, Served]:
+        """Follow a role or an address to its model and the route that serves it."""
+        # What has the form of an address is one. Anything else is a role,
+        # which may bring settings of its own.
+        role = (
+            model_id
+            if is_address(model_id)
+            else (self._config.roles or {}).get(model_id)
+        )
+        if role is None:
+            raise ResolutionError(f'No role "{model_id}".')
+        spelled = spelled_out(role)
+        found = follow(self._config.providers, spelled.model)
+        if isinstance(found, str):
+            raise ResolutionError(found)
+        entry = found.model
+        vendor = found.fields.vendor or found.route or found.provider_id
+        sdk_id = (entry.as_ if entry is not None else None) or found.model_id
+        settings: dict[str, Any] = {}
+        for layer in (
+            found.provider.settings,
+            entry.settings if entry is not None else None,
+            spelled.settings,
+        ):
+            settings = merge(settings, None if layer is None else layer.as_dict())
+        info = ModelInfo(
+            key=f"{found.provider_id}:{found.model_id}",
+            provider=found.provider_id,
+            model=found.model_id,
+            route=found.route,
+            vendor=vendor,
+            sdk_id=sdk_id,
+            slug=(entry.slug if entry is not None else None) or found.model_id,
+            api=(entry.api if entry is not None else None) or found.fields.api,
+            settings=settings,
+            cost=(entry.cost if entry is not None else None)
+            or default_cost(vendor, sdk_id),
+            **(
+                {}
+                if entry is None or entry.capabilities is None
+                else {"capabilities": entry.capabilities}
+            ),
+        )
+        return info, found

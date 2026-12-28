@@ -1397,7 +1397,7 @@ requires-dist = [
 
 [[package]]
 name = "llm-catalog-core"
-version = "0.10.12"
+version = "0.11.0"
 source = { editable = "packages/llm-catalog-core" }
 dependencies = [
     { name = "httpx" },

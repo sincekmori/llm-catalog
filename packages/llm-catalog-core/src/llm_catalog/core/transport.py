@@ -7,8 +7,8 @@ For runtimes still built on ``httpx`` (e.g. LiteLLM). SDKs that moved to
 and some reject ``httpx`` ones outright — use the identical classes in
 :mod:`llm_catalog.core.transport2` for those.
 
-What the transport rewrites, and how the ``{slug}`` placeholder is filled, is
-described once in :mod:`llm_catalog.core._rewrite`, which both flavours share.
+What the transport rewrites is described once in
+:mod:`llm_catalog.core._rewrite`, which both flavours share.
 """
 
 from collections.abc import Callable
@@ -34,7 +34,7 @@ class GatewayTransport(
     RewriteMixin[httpx.AsyncBaseTransport, httpx.Headers, httpx.Request],
     httpx.AsyncBaseTransport,
 ):
-    """Async transport that adapts vendor requests to the configured layout."""
+    """Async transport that sends a vendor SDK's requests to the gateway's layout."""
 
     _http = httpx
 

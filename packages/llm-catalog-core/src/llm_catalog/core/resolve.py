@@ -1,134 +1,109 @@
 # Copyright 2026 Shinsuke Mori
 # SPDX-License-Identifier: Apache-2.0
-"""The resolved view of a single model, produced by :class:`Catalog`.
+"""What a catalog says about one model, and what it takes to call it.
 
-A :class:`ResolvedModel` is a flat, adapter-agnostic snapshot of everything
-needed to call one model: the kind (``direct`` or ``gateway``), the vendor it
-speaks, the addressing (backend key, slug, api), the endpoint (``base_url`` and
-— for a gateway — the path template), the key source, the merged transport
-extras (``headers``/``query``), the merged call settings, the capability
-hints, and the declarative price sheet (``cost``).
-
-It deliberately holds no Pydantic AI / LiteLLM types and no production secrets —
-keys and env-var-backed header values are read from the environment lazily, at
-:meth:`ResolvedModel.api_key` / :meth:`ResolvedModel.resolved_headers` time.
+:class:`ModelInfo` is what the config says about a model: read without
+touching the environment, so it can be asked for a model whose key is not
+there. :class:`ResolvedModel` adds where and how the model is reached, with
+every ``{env:NAME}`` filled in. Neither holds any type of a runtime.
 """
 
-import os
+import re
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any
 
-from .config import (
-    API_KEY_PLACEHOLDER,
-    EnvVarRef,
-    HeaderValue,
-    ModelCapabilities,
-    ModelCost,
-)
-from .errors import ResolutionError
+from .config import ModelCapabilities, ModelCost
 
-__all__ = ["ResolvedModel"]
+__all__ = ["NO_KEY", "ModelInfo", "ResolvedModel", "place"]
 
+# What a vendor's SDK is given for an endpoint of its own with no key. The SDKs
+# take an empty key as none at all and read their own environment variable in
+# its place, whose key is another's, or refuse to start. So they get this text,
+# and GatewayTransport takes the header that carries it out again.
+NO_KEY = "llm-catalog-no-key"
 
-def _read_env(name: str, needed_for: str) -> str:
-    try:
-        return os.environ[name]
-    except KeyError as exc:
-        raise KeyError(
-            f'environment variable "{name}" is not set (needed for {needed_for})'
-        ) from exc
+_PLACEHOLDER = re.compile(r"\{(?:model|method)\}")
 
 
-@dataclass(frozen=True)
-class ResolvedModel:
-    """Flat description of one model. Adapter-agnostic.
+@dataclass(frozen=True, kw_only=True)
+class ModelInfo:
+    """What the config says about one model."""
 
-    ``vendor`` is the resolved vendor id: for a gateway model, its backend's
-    ``vendor``; for a direct model, the vendor block's ``id`` (defaulting to
-    the provider id). A direct provider whose id is not a known vendor still
-    resolves — the adapters reject it at use time.
+    # Its address, "provider:model".
+    key: str
+    provider: str
+    model: str
+    # The route that serves it, when its provider has routes.
+    route: str | None = None
+    vendor: str
+    # The id the vendor's SDK is given (`as` in the config).
+    sdk_id: str
+    # Its name in the gateway's URL.
+    slug: str
+    api: str | None = None
+    # The effective default call settings, in their camelCase (file) form: the
+    # provider's, with the model's on top, and the role's on top of those when
+    # the model was asked for by role.
+    settings: dict[str, Any] = field(default_factory=dict)
+    # Its price sheet: the config's `cost`, or else the one models.dev lists
+    # for the vendor and `sdk_id` (a snapshot that ships with this package).
+    cost: ModelCost | None = None
+    capabilities: ModelCapabilities = field(default_factory=ModelCapabilities)
 
-    ``api_key_config`` is the raw config value (a literal, an
-    :class:`~llm_catalog.core.EnvVarRef`, or ``None``);
-    ``default_api_key_env`` is the environment variable read when it is
-    ``None`` (``AI_GATEWAY_API_KEY`` for gateway providers, ``None`` for
-    direct providers — the vendor SDK's own default then applies).
+
+@dataclass(frozen=True, kw_only=True)
+class ResolvedModel(ModelInfo):
+    """One model with everything needed to call it.
+
+    ``base_url`` is the address the config states (``None`` for the vendor's
+    own endpoint), and ``path``/``methods``/``query`` the gateway's layout
+    below it. ``api_key`` is ``None`` when the vendor's SDK is to use its own
+    default, and empty for an endpoint of its own with no key: the SDK must
+    not fall back to its own environment variable there, whose key is
+    another's. Hand the SDK :attr:`sdk_api_key` and :attr:`sdk_base_url`, and
+    send its requests through the core's ``GatewayTransport``.
     """
 
-    kind: Literal["direct", "gateway"]
-    provider_id: str
-    model_id: str
-    vendor: str
-    api: str | None = None
     base_url: str | None = None
-    api_key_config: str | EnvVarRef | None = None
-    default_api_key_env: str | None = None
-    name: str | None = None  # openai-compatible metadata namespace
-    # openai-compatible only (None when unset): the server supports JSON-schema
-    # structured outputs / usage should be requested in streaming responses.
-    supports_structured_outputs: bool | None = None
-    include_usage: bool | None = None
-    # gateway-only addressing
-    backend: str | None = None  # gateway.backends key
-    slug: str | None = None  # path segment (defaults to model_id)
-    path_template: str | None = None
-    action_map: dict[str, str] = field(default_factory=dict)
-    # transport extras (for a gateway: gateway-level merged with backend-level)
-    headers: dict[str, HeaderValue] = field(default_factory=dict)
+    api_key: str | None = None
+    headers: dict[str, str] = field(default_factory=dict)
+    path: str | None = None
+    methods: dict[str, str] = field(default_factory=dict)
     query: dict[str, str] = field(default_factory=dict)
-    settings: dict[str, Any] = field(default_factory=dict)
-    capabilities: ModelCapabilities = field(default_factory=ModelCapabilities)
-    # declarative price sheet (USD per 1M tokens): the config's own, else the
-    # embedded models.dev sheet; None when neither knows the model.
-    cost: ModelCost | None = None
+    # Settings of the vendor's provider in the TypeScript AI SDK, as data.
+    options: dict[str, Any] = field(default_factory=dict)
 
     @property
-    def key(self) -> str:
-        """The model's stable ``provider:model_id`` address."""
-        return f"{self.provider_id}:{self.model_id}"
+    def sdk_api_key(self) -> str | None:
+        """The key to hand the vendor's SDK, or ``None`` for its own default.
 
-    def api_key(self) -> str | None:
-        """Return the API key, lazily and per call.
-
-        A literal ``apiKey`` is returned as-is; an ``{"envVarName": ...}``
-        reference reads that environment variable (raising :class:`KeyError`
-        with an actionable message when unset). With no key configured, the
-        ``default_api_key_env`` fallback is read (gateway providers); direct
-        providers return ``None`` so the vendor SDK's own default applies.
+        In place of an empty key it is :data:`NO_KEY`, which never leaves the
+        machine: ``GatewayTransport`` removes the header that carries it.
         """
-        needed_for = f'provider "{self.provider_id}"'
-        if isinstance(self.api_key_config, str):
-            return self.api_key_config
-        if isinstance(self.api_key_config, EnvVarRef):
-            return _read_env(self.api_key_config.env_var_name, needed_for)
-        if self.default_api_key_env is not None:
-            return _read_env(self.default_api_key_env, needed_for)
-        return None
+        return NO_KEY if self.api_key == "" else self.api_key
 
-    def resolved_headers(self) -> dict[str, str]:
-        """Resolve the configured headers to concrete string values.
+    @property
+    def sdk_base_url(self) -> str | None:
+        """The base URL to hand the vendor's SDK, or ``None`` for its own.
 
-        Env-var-backed values are read from the environment (raising
-        :class:`KeyError` when unset) and the ``{apiKey}`` placeholder in
-        inline values is replaced with :meth:`api_key`. Call this lazily,
-        when the model is actually used.
+        With a ``path`` such as ``"openai/{model}"`` it is the model's place
+        on the gateway, and the SDK's own path follows it. A path with
+        ``{method}`` replaces the SDK's path instead, which is the transport's
+        work, so the SDK is given the gateway's base.
         """
-        resolved: dict[str, str] = {}
-        for name, value in self.headers.items():
-            if isinstance(value, EnvVarRef):
-                resolved[name] = _read_env(
-                    value.env_var_name,
-                    f'header "{name}" of provider "{self.provider_id}"',
-                )
-                continue
-            final = value
-            if API_KEY_PLACEHOLDER in value:
-                key = self.api_key()
-                if key is None:
-                    raise ResolutionError(
-                        f'Header "{name}" of provider "{self.provider_id}" uses '
-                        f'"{API_KEY_PLACEHOLDER}", but no "apiKey" is configured.'
-                    )
-                final = value.replace(API_KEY_PLACEHOLDER, key)
-            resolved[name] = final
-        return resolved
+        if self.base_url is None:
+            return None
+        if self.path is None or "{method}" in self.path:
+            return self.base_url
+        return place(self.base_url, self.path, self.slug)
+
+
+def place(base_url: str, path: str, model: str, method: str = "") -> str:
+    """Return a model's place on a gateway: its ``path`` below the base, filled in."""
+    # One pass with a function, so a name is inserted as it is: a "{method}"
+    # in it is no placeholder.
+    filled = _PLACEHOLDER.sub(
+        lambda found: model if found.group(0) == "{model}" else method,
+        path.lstrip("/"),
+    )
+    return f"{base_url}/{filled}" if filled else base_url

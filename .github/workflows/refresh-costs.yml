@@ -1,9 +1,24 @@
-# Weekly refresh of the embedded models.dev price snapshot
-# (packages/llm-catalog-core/src/llm_catalog/core/costs_gen.py). Opens a PR
-# when prices changed; the fix-typed commit makes release-please ship the new
-# sheet as a llm-catalog-core patch release once merged. Note: PRs opened with
-# GITHUB_TOKEN don't trigger the CI workflow (the same limitation as the
-# release-please PR) — CI runs once more on merge to main.
+# Weekly copy of the models.dev price snapshot that ships with llm-catalog-core
+# (packages/llm-catalog-core/src/llm_catalog/core/costs.json).
+#
+# The file is not made here. sincekmori/ai-sdk-utils snapshots models.dev every
+# Monday into packages/catalog/src/costs.json, and both libraries ship that one
+# file. This workflow runs two hours later and takes whatever is on that
+# repository's main branch. When it differs, it opens a PR whose fix-typed
+# commit makes release-please ship it as a llm-catalog-core patch release,
+# waits for CI and merges it. release.yml then merges a release PR that holds
+# nothing but refreshed prices on its own (see there), so a normal week needs
+# nobody.
+#
+# What makes it safe to merge unread:
+#   - costs.json is data: json.loads reads it, nothing runs it.
+#   - This job installs nothing: it is curl and the runner's own Python.
+#   - CI holds every price to the ModelCost schema before the merge.
+#   - Only a PR made of the one file written here is merged.
+# When one of these does not hold, the PR stays open for a maintainer.
+#
+# Without the GitHub App (see "Releases" in the README) this opens the PR with
+# GITHUB_TOKEN and stops there, and CI runs once the PR is merged by hand.
 #
 # The PR title is deliberately NOT a Conventional Commit. GitHub copies the PR
 # title into the merge commit's body, and release-please parses a
@@ -14,7 +29,7 @@ name: Refresh model costs
 
 on:
   schedule:
-    - cron: "0 3 * * 1" # Mondays 03:00 UTC (12:00 JST)
+    - cron: "0 5 * * 1" # Mondays 05:00 UTC (14:00 JST), two hours after ai-sdk-utils
   workflow_dispatch:
 
 permissions: {}
@@ -23,28 +38,51 @@ concurrency:
   group: refresh-costs
   cancel-in-progress: false
 
+env:
+  SOURCE: https://raw.githubusercontent.com/sincekmori/ai-sdk-utils/main/packages/catalog/src/costs.json
+  COSTS: packages/llm-catalog-core/src/llm_catalog/core/costs.json
+
 jobs:
   refresh:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
-      contents: write # push the refresh branch
-      pull-requests: write # open the refresh PR
+      contents: write # push the refresh branch (GITHUB_TOKEN fallback)
+      pull-requests: write # open the refresh PR (GITHUB_TOKEN fallback)
+      actions: read # read the PR's CI run before the merge
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: astral-sh/setup-uv@v7
+      - name: Mint a GitHub App token
+        id: app-token
+        if: vars.APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@v3
         with:
-          enable-cache: true
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
 
-      - name: Regenerate the cost snapshot
+      - uses: actions/checkout@v7
+        with:
+          # `git push` below authenticates with the token checkout persists.
+          token: ${{ steps.app-token.outputs.token || github.token }}
+
+      - name: Copy the price snapshot
         run: |
-          uv run python packages/llm-catalog-core/scripts/generate_costs.py
-          uv run ruff format packages/llm-catalog-core/src/llm_catalog/core/costs_gen.py
+          curl --fail --silent --show-error --location --output "$COSTS" "$SOURCE"
+          # Whatever came back has to be the table: vendors, each with models.
+          python3 - "$COSTS" <<'PY'
+          import json
+          import sys
+
+          costs = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert costs, "no vendor in the copied file"
+          assert all(isinstance(sheets, dict) and sheets for sheets in costs.values())
+          PY
 
       - name: Detect changes
         id: diff
         run: |
-          if git diff --quiet -- packages/llm-catalog-core/src/llm_catalog/core/costs_gen.py; then
+          if git diff --quiet -- "$COSTS"; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
             echo "changed=true" >> "$GITHUB_OUTPUT"
@@ -53,13 +91,13 @@ jobs:
       - name: Open or update the refresh PR
         if: steps.diff.outputs.changed == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
         run: |
           branch="chore/refresh-model-costs"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git switch -c "$branch"
-          git add packages/llm-catalog-core/src/llm_catalog/core/costs_gen.py
+          git add "$COSTS"
           git commit -m "fix: refresh the embedded models.dev cost snapshot"
           git push -fu origin "$branch"
           if [ "$(gh pr list --head "$branch" --state open --json number --jq length)" = "0" ]; then
@@ -67,5 +105,12 @@ jobs:
               --base main \
               --head "$branch" \
               --title "Refresh the embedded models.dev cost snapshot" \
-              --body "Weekly automated refresh of \`packages/llm-catalog-core/src/llm_catalog/core/costs_gen.py\` from https://models.dev/api.json. Review the price diff and merge; the fix-typed commit ships it as a llm-catalog-core patch release via release-please."
+              --body "Weekly automated copy of \`$COSTS\` from $SOURCE. The fix-typed commit ships it as a llm-catalog-core patch release via release-please."
           fi
+
+      - name: Merge the refresh PR once CI passed
+        if: steps.diff.outputs.changed == 'true' && steps.app-token.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: bash .github/scripts/merge-if-only.sh chore/refresh-model-costs "$COSTS"

@@ -6,63 +6,51 @@ from typing import Any
 
 import pytest
 
+BASE = "https://gateway.example.invalid/base"
+
 
 @pytest.fixture
 def config_dict() -> dict[str, Any]:
-    """A minimal, valid gateway catalog in its file form (camelCase, as JSON)."""
+    """A gateway with three vendors' APIs behind it, in its file form."""
     return {
-        "providers": [
-            {
-                "id": "examplegw",
-                "gateway": {
-                    "baseURL": "https://gateway.example.invalid/base",
-                    "apiKey": {"envVarName": "EXAMPLEGW_API_KEY"},
-                    "backends": {
-                        "anthropic": {
-                            "vendor": "anthropic",
-                            "pathTemplate": "anthropic/{slug}",
-                        },
-                        "openai": {
-                            "vendor": "openai",
-                            "pathTemplate": "gpt/{slug}",
-                        },
-                        "google": {
-                            "vendor": "google",
-                            "pathTemplate": "gemini/{slug}:{action}",
-                            "actionMap": {
-                                "streamGenerateContent": "customStreamGenerateContent"
-                            },
+        "providers": {
+            "examplegw": {
+                "baseURL": BASE,
+                "apiKey": "{env:EXAMPLEGW_API_KEY}",
+                "settings": {"temperature": 0},
+                "routes": {
+                    "anthropic": {"path": "anthropic/{model}"},
+                    "openai": {"path": "gpt/{model}", "api": "chat"},
+                    "google": {
+                        "path": "gemini/{model}:{method}",
+                        "methods": {
+                            "streamGenerateContent": "customStreamGenerateContent"
                         },
                     },
                 },
-                "settings": {"temperature": 0},
-                "models": [
-                    {
-                        "id": "light-anthropic",
-                        "backend": "anthropic",
+                "models": {
+                    "light-anthropic": {
+                        "route": "anthropic",
                         "capabilities": {"structuredOutput": "tool"},
                     },
-                    {
-                        "id": "light-openai",
-                        "backend": "openai",
+                    "light-openai": {
+                        "route": "openai",
                         "slug": "oai-light",
-                        "api": "chat",
                         "settings": {"temperature": 0.5},
                     },
-                    {
-                        "id": "search-google",
-                        "backend": "google",
+                    "search-google": {
+                        "route": "google",
                         "capabilities": {
                             "multiStepTools": False,
                             "grounding": ["web_search"],
                         },
                     },
-                ],
+                },
             }
-        ],
+        },
         "roles": {
-            "fast": {"provider": "examplegw", "model": "light-openai"},
-            "reasoning": {"provider": "examplegw", "model": "light-anthropic"},
+            "fast": "examplegw:light-openai",
+            "reasoning": "examplegw:light-anthropic",
             "search": "examplegw:search-google",
         },
     }
@@ -70,41 +58,32 @@ def config_dict() -> dict[str, Any]:
 
 @pytest.fixture
 def direct_config_dict() -> dict[str, Any]:
-    """Direct providers only: bare vendor, string shorthand, and a full block."""
+    """Providers at their vendors' own endpoints, and one at an address of its own."""
     return {
-        "providers": [
-            {
-                # vendor defaults to the provider id
-                "id": "anthropic",
-                "models": [{"id": "claude-sonnet-5-5"}],
+        "providers": {
+            "anthropic": {
+                "models": {"claude-sonnet-5-5": {"settings": {"temperature": 1}}}
             },
-            {
-                # string shorthand
-                "id": "oai",
+            "oai": {
                 "vendor": "openai",
                 "settings": {"temperature": 0.7},
-                "models": [{"id": "gpt-6-astra"}, {"id": "gpt-6-luna", "api": "chat"}],
+                "models": {"gpt-6-luna": {"api": "chat"}},
             },
-            {
-                # full vendor block (openai-compatible requires a baseURL)
-                "id": "fireworks",
-                "vendor": {
-                    "id": "openai-compatible",
-                    "baseURL": "https://api.fireworks.example.invalid/inference/v1",
-                    "apiKey": {"envVarName": "FIREWORKS_API_KEY"},
-                    "name": "fireworks",
-                    "headers": {"x-tenant": "acme"},
-                    "query": {"api-version": "2026-01-01"},
-                },
-                "models": [{"id": "accounts/fireworks/models/gpt-oss-120b"}],
+            "fireworks": {
+                "vendor": "openai",
+                "baseURL": "https://api.fireworks.example.invalid/inference/v1",
+                "apiKey": "{env:FIREWORKS_API_KEY}",
+                "api": "chat",
+                "headers": {"x-tenant": "acme"},
+                "query": {"api-version": "2026-01-01"},
             },
-        ],
+        },
         "roles": {
             "chat": "anthropic:claude-sonnet-5-5",
             "fast": "oai:gpt-6-luna",
             "bulk": {
-                "provider": "fireworks",
-                "model": "accounts/fireworks/models/gpt-oss-120b",
+                "model": "fireworks:accounts/fireworks/models/gpt-oss-120b",
+                "settings": {"maxOutputTokens": 512},
             },
         },
     }
@@ -114,86 +93,75 @@ def direct_config_dict() -> dict[str, Any]:
 def advanced_config_dict() -> dict[str, Any]:
     """A verbatim copy of ai-sdk-catalog's ``examples/ai-sdk-catalog.advanced.json``.
 
-    The hard requirement of this library is that a config written for
-    ai-sdk-catalog works here unmodified; this fixture locks that in.
-    (Only the "$schema" pointer is dropped — it is a relative path into the
-    other repository.)
+    A config written for ai-sdk-catalog works here as it is; this fixture
+    holds the library to that. (Only the "$schema" pointer is dropped: it is a
+    relative path into the other repository.)
     """
     return {
-        "providers": [
-            {
-                "id": "openai",
+        "providers": {
+            "openai": {
+                "options": {"organization": "{env:OPENAI_ORGANIZATION}"},
                 "settings": {
                     "temperature": 0.7,
                     "maxOutputTokens": 128000,
                     "providerOptions": {"openai": {"reasoningEffort": "low"}},
                 },
-                "models": [
-                    {"id": "gpt-6-astra"},
-                    {
-                        "id": "gpt-6-luna",
+                "models": {
+                    "gpt-6-luna": {
                         "settings": {
                             "temperature": 0.2,
                             "providerOptions": {"openai": {"parallelToolCalls": False}},
-                        },
-                    },
-                ],
-            },
-            {
-                "id": "anthropic",
-                "models": [{"id": "claude-sonnet-5-5", "settings": {"temperature": 1}}],
-            },
-            {
-                "id": "fireworks",
-                "vendor": {
-                    "id": "openai-compatible",
-                    "baseURL": "https://api.fireworks.ai/inference/v1",
-                    "apiKey": {"envVarName": "FIREWORKS_API_KEY"},
-                    "name": "fireworks",
-                    "supportsStructuredOutputs": True,
+                        }
+                    }
                 },
-                "models": [{"id": "accounts/fireworks/models/gpt-oss-120b"}],
             },
-            {
-                "id": "acme",
-                "gateway": {
-                    "baseURL": "https://gateway.example.com/v1",
-                    "apiKey": {"envVarName": "ACME_API_KEY"},
-                    "headers": {
-                        "Authorization": "Bearer {apiKey}",
-                        "Ocp-Apim-Subscription-Key": {
-                            "envVarName": "ACME_SUBSCRIPTION_KEY"
-                        },
+            "anthropic": {
+                "models": {"claude-sonnet-5-5": {"settings": {"temperature": 1}}}
+            },
+            "fireworks": {
+                "vendor": "openai",
+                "baseURL": "https://api.fireworks.ai/inference/v1",
+                "apiKey": "{env:FIREWORKS_API_KEY}",
+                "api": "chat",
+            },
+            "acme": {
+                "baseURL": "https://gateway.example.com/v1",
+                "apiKey": "{env:ACME_API_KEY}",
+                "headers": {
+                    "Authorization": "Bearer {env:ACME_API_KEY}",
+                    "Ocp-Apim-Subscription-Key": "{env:ACME_SUBSCRIPTION_KEY}",
+                },
+                "query": {"api-version": "2026-01-01"},
+                "routes": {
+                    "claude-eu": {
+                        "vendor": "anthropic",
+                        "path": "eu/anthropic/{model}",
                     },
-                    "query": {"api-version": "2026-01-01"},
-                    "backends": {
-                        "claude-eu": {
-                            "vendor": "anthropic",
-                            "pathTemplate": "eu/anthropic/{slug}",
-                        },
-                        "claude-us": {
-                            "vendor": "anthropic",
-                            "pathTemplate": "us/anthropic/{slug}",
-                        },
-                        "gemini": {
-                            "vendor": "google",
-                            "pathTemplate": "google/{slug}:{action}",
-                            "actionMap": {
-                                "streamGenerateContent": "customStreamGenerateContent"
-                            },
+                    "claude-us": {
+                        "vendor": "anthropic",
+                        "path": "us/anthropic/{model}",
+                    },
+                    "google": {
+                        "path": "google/{model}:{method}",
+                        "methods": {
+                            "streamGenerateContent": "customStreamGenerateContent"
                         },
                     },
                 },
-                "models": [
-                    {"id": "claude-opus-5-5", "backend": "claude-eu"},
-                    {"id": "gemini-3.8-flash", "backend": "gemini", "slug": "flash"},
-                ],
+                "models": {
+                    "claude-opus-5-5": {"route": "claude-eu"},
+                    "gemini-3.8-flash": {"route": "google", "slug": "flash"},
+                },
             },
-        ],
+        },
         "roles": {
             "chat": "anthropic:claude-sonnet-5-5",
             "search": "acme:gemini-3.8-flash",
             "summarize": "openai:gpt-6-luna",
             "bulk": "fireworks:accounts/fireworks/models/gpt-oss-120b",
+            "review": {
+                "model": "anthropic:claude-sonnet-5-5",
+                "settings": {"temperature": 0},
+            },
         },
     }

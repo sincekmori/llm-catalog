@@ -1,378 +1,302 @@
 # Copyright 2026 Shinsuke Mori
 # SPDX-License-Identifier: Apache-2.0
-"""Config schema, alias handling, and validation (all through Catalog)."""
+"""The config's shape, and the references in it that must lead somewhere."""
 
-import copy
 from typing import Any
 
 import pytest
 
-from llm_catalog.core import Catalog, CatalogConfig, ConfigError, EnvVarRef
+from llm_catalog.core import (
+    Catalog,
+    CatalogConfig,
+    ConfigError,
+    RoleTable,
+    env_name_of,
+    env_names,
+    env_ref,
+    fill_env,
+    merge_configs,
+    places_of,
+    split_address,
+)
 
 
-def parse(data: dict[str, Any]) -> CatalogConfig:
-    # Catalog validates its own input; there is no separate parse entry point.
-    return Catalog(data).config
+def _problem(config: dict[str, Any]) -> str:
+    with pytest.raises(ConfigError) as caught:
+        Catalog(config)
+    return str(caught.value)
 
 
-def test_parses_camelcase_aliases(config_dict: dict[str, Any]) -> None:
-    cfg = parse(config_dict)
-    gw = cfg.providers[0].gateway
-    assert gw is not None
-    assert gw.base_url == "https://gateway.example.invalid/base"
-    assert gw.api_key == EnvVarRef(envVarName="EXAMPLEGW_API_KEY")
-    assert gw.backends["anthropic"].path_template == "anthropic/{slug}"
-    assert gw.backends["anthropic"].vendor == "anthropic"
-    assert gw.backends["google"].action_map == {
+def test_reads_the_file_form(config_dict: dict[str, Any]) -> None:
+    config = CatalogConfig.model_validate(config_dict)
+    gateway = config.providers["examplegw"]
+    assert gateway.base_url == "https://gateway.example.invalid/base"
+    assert gateway.routes is not None
+    assert gateway.routes["google"].methods == {
         "streamGenerateContent": "customStreamGenerateContent"
     }
+    assert gateway.models is not None
+    assert gateway.models["light-openai"].slug == "oai-light"
 
 
-def test_capabilities_camelcase_and_defaults(config_dict: dict[str, Any]) -> None:
-    cfg = parse(config_dict)
-    anthropic_model = cfg.providers[0].models[0]
-    assert anthropic_model.capabilities.structured_output == "tool"
-    # defaults applied for unspecified fields
-    assert anthropic_model.capabilities.multi_step_tools is True
-    assert anthropic_model.capabilities.grounding == []
-    google_model = cfg.providers[0].models[2]
-    assert google_model.capabilities.multi_step_tools is False
-
-
-def test_snake_case_also_accepted(config_dict: dict[str, Any]) -> None:
-    # populate_by_name: Python-side construction may use snake_case keys.
-    config_dict["providers"][0]["models"][0]["capabilities"] = {
-        "structured_output": "prompted"
-    }
-    cfg = parse(config_dict)
-    assert cfg.providers[0].models[0].capabilities.structured_output == "prompted"
-
-
-def test_top_level_schema_key_accepted(config_dict: dict[str, Any]) -> None:
-    # Configs may point at schema.json for editor validation.
-    config_dict["$schema"] = "./schema.json"
-    parse(config_dict)
-
-
-def test_api_key_env_var_name_removed(config_dict: dict[str, Any]) -> None:
-    # The 0.7 schema replaced apiKeyEnvVarName with apiKey: {"envVarName": ...};
-    # strict validation makes the removed key fail loudly.
-    config_dict["providers"][0]["gateway"]["apiKeyEnvVarName"] = "EXAMPLEGW_API_KEY"
-    with pytest.raises(ConfigError, match="apiKeyEnvVarName"):
-        parse(config_dict)
-
-
-def test_api_key_literal_accepted(config_dict: dict[str, Any]) -> None:
-    config_dict["providers"][0]["gateway"]["apiKey"] = "local-dummy"
-    cfg = parse(config_dict)
-    gw = cfg.providers[0].gateway
-    assert gw is not None
-    assert gw.api_key == "local-dummy"
-
-
-def test_free_form_backend_keys(config_dict: dict[str, Any]) -> None:
-    # Backends live under keys of your choice; the same vendor may appear twice.
-    gw = config_dict["providers"][0]["gateway"]
-    gw["backends"]["claude-eu"] = {
-        "vendor": "anthropic",
-        "pathTemplate": "eu/anthropic/{slug}",
-    }
-    config_dict["providers"][0]["models"].append(
-        {"id": "eu-anthropic", "backend": "claude-eu"}
+def test_python_names_are_accepted_too() -> None:
+    config = CatalogConfig.model_validate(
+        {
+            "providers": {
+                "local": {"vendor": "openai", "base_url": "http://localhost/v1"}
+            },
+            "roles": {"chat": "local:llama3.3"},
+        }
     )
-    cfg = parse(config_dict)
-    assert cfg.providers[0].models[-1].backend == "claude-eu"
+    assert config.providers["local"].base_url == "http://localhost/v1"
 
 
-def test_backend_requires_vendor(config_dict: dict[str, Any]) -> None:
-    gw = config_dict["providers"][0]["gateway"]
-    del gw["backends"]["anthropic"]["vendor"]
-    with pytest.raises(ConfigError, match="vendor"):
-        parse(config_dict)
-
-
-def test_unknown_backend_vendor_rejected(config_dict: dict[str, Any]) -> None:
-    gw = config_dict["providers"][0]["gateway"]
-    gw["backends"]["bogus"] = {"vendor": "bogus", "pathTemplate": "x/{slug}"}
-    with pytest.raises(ConfigError):
-        parse(config_dict)
-
-
-def test_role_shorthand_and_object_form(config_dict: dict[str, Any]) -> None:
-    # "provider:model" and {provider, model} are equivalent.
-    cfg = parse(config_dict)
-    assert cfg.roles["search"] == "examplegw:search-google"
-    config_dict["roles"]["search"] = {
-        "provider": "examplegw",
-        "model": "search-google",
-    }
-    parse(config_dict)
-
-
-def test_role_shorthand_without_colon_rejected(config_dict: dict[str, Any]) -> None:
-    config_dict["roles"]["search"] = "just-a-model-id"
-    with pytest.raises(ConfigError):
-        parse(config_dict)
-
-
-def test_unknown_role_target_rejected(config_dict: dict[str, Any]) -> None:
-    config_dict["roles"]["fast"]["model"] = "does-not-exist"
-    with pytest.raises(ConfigError, match="unknown model"):
-        parse(config_dict)
-
-
-def test_unknown_role_provider_rejected(config_dict: dict[str, Any]) -> None:
-    config_dict["roles"]["fast"]["provider"] = "nope"
-    with pytest.raises(ConfigError, match="unknown provider"):
-        parse(config_dict)
-
-
-def test_backend_not_configured_rejected(config_dict: dict[str, Any]) -> None:
-    # remove the google backend but keep a model that points at it
-    del config_dict["providers"][0]["gateway"]["backends"]["google"]
-    with pytest.raises(ConfigError, match="is not configured"):
-        parse(config_dict)
-
-
-def test_gateway_model_requires_backend(config_dict: dict[str, Any]) -> None:
-    del config_dict["providers"][0]["models"][0]["backend"]
-    with pytest.raises(ConfigError, match='must set a "backend"'):
-        parse(config_dict)
-
-
-def test_path_template_requires_slug(config_dict: dict[str, Any]) -> None:
-    backends = config_dict["providers"][0]["gateway"]["backends"]
-    backends["anthropic"]["pathTemplate"] = "anthropic/fixed"
-    with pytest.raises(ConfigError, match=r"\{slug\}"):
-        parse(config_dict)
-
-
-def test_google_path_template_requires_action(config_dict: dict[str, Any]) -> None:
-    backends = config_dict["providers"][0]["gateway"]["backends"]
-    backends["google"]["pathTemplate"] = "gemini/{slug}"
-    with pytest.raises(ConfigError, match=r"\{action\}"):
-        parse(config_dict)
-
-
-def test_action_map_only_on_google(config_dict: dict[str, Any]) -> None:
-    backends = config_dict["providers"][0]["gateway"]["backends"]
-    backends["openai"]["actionMap"] = {"a": "b"}
-    with pytest.raises(ConfigError, match="actionMap"):
-        parse(config_dict)
-
-
-def test_backend_name_only_on_openai_compatible(config_dict: dict[str, Any]) -> None:
-    backends = config_dict["providers"][0]["gateway"]["backends"]
-    backends["openai"]["name"] = "my-namespace"
-    with pytest.raises(ConfigError, match='"name"'):
-        parse(config_dict)
-
-
-# --- openai-compatible-only options (name / supportsStructuredOutputs /
-# includeUsage): accepted for that vendor — direct blocks and gateway backends
-# alike — and rejected everywhere else, mirroring ai-sdk-catalog 0.11.
-
-
-def test_compatible_options_accepted_on_vendor_block(
-    direct_config_dict: dict[str, Any],
-) -> None:
-    block = direct_config_dict["providers"][2]["vendor"]
-    block["supportsStructuredOutputs"] = True
-    block["includeUsage"] = False
-    parsed = parse(direct_config_dict).providers[2].vendor
-    assert not isinstance(parsed, str)
-    assert parsed is not None
-    assert parsed.supports_structured_outputs is True
-    assert parsed.include_usage is False
-
-
-def test_compatible_options_accepted_on_backend(config_dict: dict[str, Any]) -> None:
-    gw = config_dict["providers"][0]["gateway"]
-    gw["backends"]["fw"] = {
-        "vendor": "openai-compatible",
-        "pathTemplate": "fireworks/{slug}",
-        "name": "fireworks",
-        "supportsStructuredOutputs": True,
-        "includeUsage": True,
-    }
-    gateway = parse(config_dict).providers[0].gateway
-    assert gateway is not None
-    backend = gateway.backends["fw"]
-    assert backend.supports_structured_outputs is True
-    assert backend.include_usage is True
-
-
-@pytest.mark.parametrize(
-    "flags",
-    [{"supportsStructuredOutputs": True}, {"includeUsage": False}, {"name": "nope"}],
-)
-def test_compatible_options_rejected_on_other_vendor(flags: dict[str, Any]) -> None:
-    config = {
-        "providers": [
-            {
-                "id": "anthropic",
-                "vendor": flags,
-                "models": [{"id": "claude-sonnet-5-5"}],
-            }
-        ],
-        "roles": {},
-    }
-    with pytest.raises(
-        ConfigError, match='applies only to the "openai-compatible" vendor'
-    ) as excinfo:
-        parse(config)
-    assert f'"vendor.{next(iter(flags))}"' in str(excinfo.value)
-
-
-@pytest.mark.parametrize("field", ["supportsStructuredOutputs", "includeUsage", "name"])
-def test_compatible_options_rejected_on_other_backend(
-    config_dict: dict[str, Any], field: str
-) -> None:
-    backend = config_dict["providers"][0]["gateway"]["backends"]["anthropic"]
-    backend[field] = "nope" if field == "name" else True
-    with pytest.raises(
-        ConfigError,
-        match=f'"{field}", which only applies to an "openai-compatible" backend',
-    ):
-        parse(config_dict)
-
-
-def test_duplicate_provider_id_rejected(config_dict: dict[str, Any]) -> None:
-    config_dict["providers"].append(copy.deepcopy(config_dict["providers"][0]))
-    with pytest.raises(ConfigError, match="Duplicate provider id"):
-        parse(config_dict)
-
-
-def test_duplicate_model_id_rejected(config_dict: dict[str, Any]) -> None:
-    config_dict["providers"][0]["models"].append(
-        copy.deepcopy(config_dict["providers"][0]["models"][0])
+def test_as_is_read_under_a_python_name() -> None:
+    config = CatalogConfig.model_validate(
+        {"providers": {"openai": {"models": {"fast": {"as": "gpt-6-luna"}}}}}
     )
-    with pytest.raises(ConfigError, match="Duplicate model id"):
-        parse(config_dict)
+    models = config.providers["openai"].models
+    assert models is not None
+    assert models["fast"].as_ == "gpt-6-luna"
 
 
-def test_provider_id_must_not_contain_colon(config_dict: dict[str, Any]) -> None:
-    config_dict["providers"][0]["id"] = "example:gw"
-    config_dict["roles"] = {}
-    with pytest.raises(ConfigError, match='must not contain ":"'):
-        parse(config_dict)
+def test_schema_pointer_and_empty_tables_are_accepted() -> None:
+    Catalog({"$schema": "./schema.json", "providers": {}, "roles": {}})
 
 
-def test_extra_keys_forbidden(config_dict: dict[str, Any]) -> None:
-    config_dict["providers"][0]["bogus"] = 1
-    with pytest.raises(ConfigError):
-        parse(config_dict)
-
-
-def test_unknown_settings_key_rejected(config_dict: dict[str, Any]) -> None:
-    # settings are typed and strict, exactly like ai-sdk-catalog's ModelSettings.
-    config_dict["providers"][0]["settings"]["temperatur"] = 0
-    with pytest.raises(ConfigError, match="temperatur"):
-        parse(config_dict)
-
-
-def test_cost_parsed_with_camelcase_buckets(config_dict: dict[str, Any]) -> None:
-    config_dict["providers"][0]["models"][0]["cost"] = {
-        "input": 1.25,
-        "output": 10,
-        "cacheRead": 0.125,
-    }
-    cost = parse(config_dict).providers[0].models[0].cost
-    assert cost is not None
-    assert cost.cache_read == 0.125  # camelCase alias -> snake_case attribute
-    assert cost.as_dict() == {"input": 1.25, "output": 10.0, "cacheRead": 0.125}
-
-
-def test_cost_rejects_impossible_prices(config_dict: dict[str, Any]) -> None:
-    # Mirrors ai-sdk-catalog: strict buckets, nonnegative, bounded at $1000/1M
-    # so a per-token or per-1K unit mix-up fails instead of inflating estimates.
-    model = config_dict["providers"][0]["models"][0]
-    model["cost"] = {"input": 1.25, "prompt": 1.25}  # not a billing bucket
-    with pytest.raises(ConfigError, match="prompt"):
-        parse(config_dict)
-    model["cost"] = {"output": -1}  # prices are nonnegative
-    with pytest.raises(ConfigError):
-        parse(config_dict)
-    model["cost"] = {"output": 1500}  # a per-1K unit mix-up
-    with pytest.raises(ConfigError):
-        parse(config_dict)
-
-
-def test_all_issues_reported_at_once(config_dict: dict[str, Any]) -> None:
-    # Invariant violations are collected, not raised one at a time.
-    config_dict["roles"]["fast"]["model"] = "ghost"
-    config_dict["providers"][0]["models"].append(
-        copy.deepcopy(config_dict["providers"][0]["models"][0])
-    )
-    with pytest.raises(ConfigError) as excinfo:
-        parse(config_dict)
-    message = str(excinfo.value)
-    assert "ghost" in message
-    assert "Duplicate model id" in message
-
-
-def test_validated_config_passes_through(config_dict: dict[str, Any]) -> None:
-    cfg = parse(config_dict)
-    assert Catalog(cfg).config is cfg
-
-
-# --- direct providers ---------------------------------------------------------
-
-
-def test_direct_providers_accepted(direct_config_dict: dict[str, Any]) -> None:
-    cfg = parse(direct_config_dict)
-    assert cfg.providers[0].vendor is None  # defaults to the provider id
-    assert cfg.providers[1].vendor == "openai"  # string shorthand
-    block = cfg.providers[2].vendor
-    assert not isinstance(block, str)
-    assert block is not None
-    assert block.id == "openai-compatible"
-    assert block.api_key == EnvVarRef(envVarName="FIREWORKS_API_KEY")
-
-
-def test_vendor_and_gateway_mutually_exclusive(config_dict: dict[str, Any]) -> None:
-    config_dict["providers"][0]["vendor"] = "openai"
-    with pytest.raises(ConfigError, match="either direct or gateway-routed"):
-        parse(config_dict)
-
-
-def test_direct_model_must_not_set_backend_or_slug(
-    direct_config_dict: dict[str, Any],
-) -> None:
-    direct_config_dict["providers"][0]["models"][0]["backend"] = "anthropic"
-    direct_config_dict["providers"][0]["models"][0]["slug"] = "claude"
-    with pytest.raises(ConfigError) as excinfo:
-        parse(direct_config_dict)
-    message = str(excinfo.value)
-    assert '"backend"' in message
-    assert '"slug"' in message
-
-
-def test_openai_compatible_requires_base_url(
-    direct_config_dict: dict[str, Any],
-) -> None:
-    del direct_config_dict["providers"][2]["vendor"]["baseURL"]
-    with pytest.raises(ConfigError, match="baseURL"):
-        parse(direct_config_dict)
-
-
-def test_api_key_placeholder_requires_api_key(
-    direct_config_dict: dict[str, Any],
-) -> None:
-    block = direct_config_dict["providers"][2]["vendor"]
-    del block["apiKey"]
-    block["headers"] = {"Authorization": "Bearer {apiKey}"}
-    with pytest.raises(ConfigError, match=r"\{apiKey\}"):
-        parse(direct_config_dict)
-
-
-# --- shared-file guarantee ------------------------------------------------------
-
-
-def test_ai_sdk_catalog_advanced_example_validates(
+def test_advanced_example_of_ai_sdk_catalog_is_read_as_it_is(
     advanced_config_dict: dict[str, Any],
 ) -> None:
-    # The whole point of this library: an ai-sdk-catalog config, unmodified.
-    cfg = parse(advanced_config_dict)
-    assert {p.id for p in cfg.providers} == {"openai", "anthropic", "fireworks", "acme"}
-    assert set(cfg.roles) == {"chat", "search", "summarize", "bulk"}
+    catalog = Catalog(advanced_config_dict)
+    assert catalog.roles() == ["chat", "search", "summarize", "bulk", "review"]
+    assert catalog.describe("review").settings == {"temperature": 0}
+    assert catalog.describe("search").vendor == "google"
+
+
+def test_a_role_is_an_address_or_a_table(direct_config_dict: dict[str, Any]) -> None:
+    config = CatalogConfig.model_validate(direct_config_dict)
+    assert config.roles is not None
+    assert config.roles["chat"] == "anthropic:claude-sonnet-5-5"
+    assert isinstance(config.roles["bulk"], RoleTable)
+
+
+def test_unknown_keys_fail(config_dict: dict[str, Any]) -> None:
+    config_dict["providers"]["examplegw"]["baseUrl"] = "x"
+    assert "providers.examplegw.baseUrl" in _problem(config_dict)
+
+
+def test_unknown_setting_fails(config_dict: dict[str, Any]) -> None:
+    config_dict["providers"]["examplegw"]["settings"] = {"temprature": 0}
+    assert "temprature" in _problem(config_dict)
+
+
+def test_a_role_that_is_no_address_fails(config_dict: dict[str, Any]) -> None:
+    config_dict["roles"]["fast"] = "light-openai"
+    assert "roles.fast" in _problem(config_dict)
+
+
+def test_a_role_must_lead_to_a_provider(config_dict: dict[str, Any]) -> None:
+    config_dict["roles"]["fast"] = "nowhere:model"
+    assert 'roles.fast: No provider "nowhere" for "nowhere:model".' in _problem(
+        config_dict
+    )
+
+
+def test_a_role_table_is_reported_at_its_model(config_dict: dict[str, Any]) -> None:
+    config_dict["roles"]["fast"] = {"model": "nowhere:model"}
+    assert "roles.fast.model: No provider" in _problem(config_dict)
+
+
+def test_several_routes_need_the_model_listed(config_dict: dict[str, Any]) -> None:
+    config_dict["roles"]["fast"] = "examplegw:unlisted"
+    problem = _problem(config_dict)
+    assert 'several routes could serve "unlisted"' in problem
+    assert "(anthropic, openai, google)" in problem
+
+
+def test_a_model_must_name_a_route_that_exists(config_dict: dict[str, Any]) -> None:
+    config_dict["providers"]["examplegw"]["models"]["light-openai"]["route"] = "gpt"
+    assert (
+        'providers.examplegw.models.light-openai: Provider "examplegw": '
+        '"light-openai" names the route "gpt", which is not under "routes".'
+    ) in _problem(config_dict)
+
+
+def test_one_route_serves_every_model_of_its_provider() -> None:
+    catalog = Catalog(
+        {
+            "providers": {
+                "acme": {
+                    "baseURL": "https://acme.example.invalid",
+                    "routes": {"openai": {"path": "openai/{model}"}},
+                }
+            }
+        }
+    )
+    assert catalog.describe("acme:anything").route == "openai"
+
+
+def test_a_layout_needs_a_base_url() -> None:
+    problem = _problem({"providers": {"acme": {"path": "x/{model}", "query": {}}}})
+    assert (
+        'providers.acme: "path", "query" describe a gateway, so a "baseURL" is needed.'
+    ) in problem
+
+
+def test_unknown_placeholder_in_a_path_fails(config_dict: dict[str, Any]) -> None:
+    config_dict["providers"]["examplegw"]["routes"]["openai"]["path"] = "gpt/{slug}"
+    assert (
+        'providers.examplegw.routes.openai: Unknown placeholder "{slug}" in path '
+        '"gpt/{slug}"'
+    ) in _problem(config_dict)
+
+
+def test_methods_need_the_method_in_the_path(config_dict: dict[str, Any]) -> None:
+    config_dict["providers"]["examplegw"]["routes"]["openai"]["methods"] = {"a": "b"}
+    assert '"methods" renames the "{method}" of the path' in _problem(config_dict)
+
+
+def test_a_slug_needs_a_path(direct_config_dict: dict[str, Any]) -> None:
+    direct_config_dict["providers"]["oai"]["models"]["gpt-6-luna"]["slug"] = "luna"
+    assert (
+        'providers.oai.models.gpt-6-luna: "slug" is the model\'s name in a "path"'
+    ) in _problem(direct_config_dict)
+
+
+def test_names_hold_no_colon() -> None:
+    problem = _problem({"providers": {"a:b": {}}})
+    assert 'providers.a:b: A name must not contain ":".' in problem
+
+
+def test_options_cannot_restate_a_field() -> None:
+    problem = _problem({"providers": {"openai": {"options": {"apiKey": "k"}}}})
+    assert '"apiKey" cannot be an option' in problem
+
+
+def test_an_impossible_price_fails(direct_config_dict: dict[str, Any]) -> None:
+    models = direct_config_dict["providers"]["anthropic"]["models"]
+    models["claude-sonnet-5-5"]["cost"] = {"input": 3000}
+    assert "cost.input" in _problem(direct_config_dict)
+
+
+def test_every_complaint_is_reported_at_once(config_dict: dict[str, Any]) -> None:
+    config_dict["roles"]["fast"] = "nowhere:model"
+    config_dict["providers"]["examplegw"]["models"]["light-openai"]["route"] = "gpt"
+    problem = _problem(config_dict)
+    assert problem.startswith("Invalid catalog config (2 issue(s)):")
+    assert problem.count("\n") == 2
+
+
+def test_a_validated_config_passes_through(config_dict: dict[str, Any]) -> None:
+    config = CatalogConfig.model_validate(config_dict)
+    assert Catalog(config).config is config
+
+
+def test_places_are_a_provider_or_each_of_its_routes(
+    config_dict: dict[str, Any], direct_config_dict: dict[str, Any]
+) -> None:
+    gateway = places_of(CatalogConfig.model_validate(config_dict))
+    assert [(".".join(place.path), place.vendor) for place in gateway] == [
+        ("providers.examplegw.routes.anthropic", "anthropic"),
+        ("providers.examplegw.routes.openai", "openai"),
+        ("providers.examplegw.routes.google", "google"),
+    ]
+    # A route takes over its provider's fields.
+    assert gateway[0].fields.base_url == "https://gateway.example.invalid/base"
+    assert gateway[0].fields.api_key == "{env:EXAMPLEGW_API_KEY}"
+    direct = places_of(CatalogConfig.model_validate(direct_config_dict))
+    assert [(place.provider, place.route, place.vendor) for place in direct] == [
+        ("anthropic", None, "anthropic"),
+        ("oai", None, "openai"),
+        ("fireworks", None, "openai"),
+    ]
+
+
+def test_a_route_merges_its_tables_over_its_providers() -> None:
+    config = CatalogConfig.model_validate(
+        {
+            "providers": {
+                "acme": {
+                    "baseURL": "https://acme.example.invalid",
+                    "headers": {"x-team": "a", "x-env": "prod"},
+                    "routes": {"openai": {"headers": {"x-team": "b"}}},
+                }
+            }
+        }
+    )
+    assert places_of(config)[0].fields.headers == {"x-team": "b", "x-env": "prod"}
+
+
+def test_merge_configs_puts_tables_on_top_of_each_other() -> None:
+    merged = merge_configs(
+        {
+            "providers": {"openai": {"settings": {"temperature": 0.7, "topP": 1}}},
+            "roles": {"chat": "openai:gpt-6-astra"},
+        },
+        {
+            "providers": {"openai": {"settings": {"temperature": 0}}},
+            "roles": {"chat": "openai:gpt-6-luna", "fast": "openai:gpt-6-luna"},
+        },
+    )
+    assert merged == {
+        "providers": {"openai": {"settings": {"temperature": 0, "topP": 1}}},
+        "roles": {"chat": "openai:gpt-6-luna", "fast": "openai:gpt-6-luna"},
+    }
+
+
+def test_split_address_splits_at_the_first_colon() -> None:
+    assert split_address("ollama:gemma4:e4b") == ("ollama", "gemma4:e4b")
+
+
+def test_env_names_lists_each_name_once_in_written_order() -> None:
+    names = env_names(
+        {
+            "providers": {
+                "openai": {"apiKey": "{env:OPENAI_API_KEY}"},
+                "acme": {
+                    "baseURL": "https://{env:ACME_HOST}/v1",
+                    "headers": {"Authorization": "Bearer {env:ACME_KEY}"},
+                    "query": {"api-version": "{env:ACME_VERSION}"},
+                    "options": {"organization": "{env:OPENAI_API_KEY}"},
+                    "routes": {"google": {"apiKey": "{env:ACME_GOOGLE_KEY}"}},
+                },
+                "soon": "not a table yet",
+            }
+        }
+    )
+    assert names == [
+        "OPENAI_API_KEY",
+        "ACME_HOST",
+        "ACME_KEY",
+        "ACME_VERSION",
+        "ACME_GOOGLE_KEY",
+    ]
+
+
+def test_env_names_reads_a_validated_config(config_dict: dict[str, Any]) -> None:
+    assert env_names(CatalogConfig.model_validate(config_dict)) == ["EXAMPLEGW_API_KEY"]
+
+
+def test_env_references_are_written_and_read_back() -> None:
+    assert env_ref("OPENAI_API_KEY") == "{env:OPENAI_API_KEY}"
+    assert env_name_of("{env:OPENAI_API_KEY}") == "OPENAI_API_KEY"
+    assert env_name_of("Bearer {env:ACME_KEY}") is None
+    assert env_name_of("sk-plain") is None
+
+
+def test_fill_env_fills_every_string_however_deep() -> None:
+    values = {"HOST": "acme.example", "KEY": "secret"}
+    filled = fill_env(
+        {
+            "baseURL": "https://{env:HOST}/v1",
+            "headers": {"Authorization": "Bearer {env:KEY}", "x-team": "{env:TEAM}"},
+            "retries": 2,
+        },
+        values.get,
+        lambda name: f"<{name}>",
+    )
+    assert filled == {
+        "baseURL": "https://acme.example/v1",
+        "headers": {"Authorization": "Bearer secret", "x-team": "<TEAM>"},
+        "retries": 2,
+    }

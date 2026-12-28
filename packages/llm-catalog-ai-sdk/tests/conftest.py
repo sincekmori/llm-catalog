@@ -8,17 +8,19 @@ import httpx2
 import pytest
 
 BASE = "https://gateway.example.invalid/base"
-COMPAT_BASE = "https://compat.example.invalid/v1"
+OWN_BASE = "https://api.fireworks.example.invalid/inference/v1"
+LOCAL_BASE = "http://localhost:11434/v1"
 
 
 @pytest.fixture(autouse=True)
 def _env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("EXAMPLEGW_API_KEY", "test-key")
-    # direct providers fall back to the vendor's own key env vars
+    monkeypatch.setenv("FIREWORKS_API_KEY", "fireworks-test-key")
+    # A provider at its vendor's own endpoint leaves the key to `ai`, which
+    # reads the vendor's own variable.
     monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-test-key")
     monkeypatch.setenv("OPENAI_API_KEY", "openai-test-key")
-    monkeypatch.setenv("FIREWORKS_API_KEY", "fireworks-test-key")
-    # `ai` honours these for its direct providers; keep the tests hermetic.
+    # `ai` reads these too when it is given no base URL; keep the tests hermetic.
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
 
@@ -26,29 +28,21 @@ def _env(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 def config_dict() -> dict[str, Any]:
     return {
-        "providers": [
-            {
-                "id": "examplegw",
-                "gateway": {
-                    "baseURL": BASE,
-                    "apiKey": {"envVarName": "EXAMPLEGW_API_KEY"},
-                    "backends": {
-                        "anthropic": {
-                            "vendor": "anthropic",
-                            "pathTemplate": "anthropic/{slug}",
-                        },
-                        "openai": {
-                            "vendor": "openai",
-                            "pathTemplate": "gpt/{slug}",
-                        },
-                    },
-                },
+        "providers": {
+            # A gateway with two vendors' APIs behind it.
+            "examplegw": {
+                "baseURL": BASE,
+                "apiKey": "{env:EXAMPLEGW_API_KEY}",
                 "settings": {"temperature": 0},
-                "models": [
-                    {"id": "light-anthropic", "backend": "anthropic"},
-                    {
-                        "id": "light-openai",
-                        "backend": "openai",
+                "routes": {
+                    "anthropic": {"path": "anthropic/{model}"},
+                    # `api` left out: OpenAI's default, the Responses API.
+                    "openai": {"path": "gpt/{model}"},
+                },
+                "models": {
+                    "light-anthropic": {"route": "anthropic"},
+                    "light-openai": {
+                        "route": "openai",
                         "slug": "oai-light",
                         "api": "chat",
                         "settings": {
@@ -58,43 +52,39 @@ def config_dict() -> dict[str, Any]:
                             "seed": 7,
                         },
                     },
-                    {
-                        # api omitted -> the OpenAI vendor default (Responses API)
-                        "id": "resp-openai",
-                        "backend": "openai",
-                    },
-                ],
-            },
-            {
-                # direct provider; vendor defaults to the provider id
-                "id": "anthropic",
-                "models": [{"id": "claude-sonnet-5-5"}],
-            },
-            {
-                "id": "openai",
-                "models": [{"id": "gpt-6-astra"}, {"id": "gpt-6-luna", "api": "chat"}],
-            },
-            {
-                # direct openai-compatible provider with a vendor block
-                "id": "fireworks",
-                "vendor": {
-                    "id": "openai-compatible",
-                    "baseURL": COMPAT_BASE,
-                    "apiKey": {"envVarName": "FIREWORKS_API_KEY"},
-                    "name": "fireworks",
-                    "headers": {"x-tenant": "acme"},
+                    "resp-openai": {"route": "openai"},
                 },
-                "models": [{"id": "gpt-oss-120b"}],
             },
-        ],
+            # Providers at their vendors' own endpoints: the vendor is the
+            # provider's name.
+            "anthropic": {},
+            "openai": {"models": {"gpt-6-luna": {"api": "chat"}}},
+            # A server that speaks OpenAI's API at an address of its own, with
+            # a key.
+            "fireworks": {
+                "vendor": "openai",
+                "baseURL": OWN_BASE,
+                "apiKey": "{env:FIREWORKS_API_KEY}",
+                "api": "chat",
+                "headers": {"x-tenant": "acme"},
+                "query": {"api-version": "2026-01-01"},
+            },
+            # The same with no key.
+            "local": {"vendor": "openai", "baseURL": LOCAL_BASE, "api": "chat"},
+        },
         "roles": {
-            "fast": {"provider": "examplegw", "model": "light-openai"},
+            "fast": "examplegw:light-openai",
             "respond": "examplegw:resp-openai",
             "reasoning": "examplegw:light-anthropic",
+            "careful": {
+                "model": "examplegw:light-openai",
+                "settings": {"temperature": 0, "maxOutputTokens": 64},
+            },
             "chat": "anthropic:claude-sonnet-5-5",
             "direct-responses": "openai:gpt-6-astra",
             "direct-chat": "openai:gpt-6-luna",
-            "bulk": "fireworks:gpt-oss-120b",
+            "bulk": "fireworks:accounts/fireworks/models/gpt-oss-120b",
+            "offline": "local:gemma4:e4b",
         },
     }
 
@@ -102,11 +92,11 @@ def config_dict() -> dict[str, Any]:
 class Wire:
     """Stands in for the network: records each request, answers with an error.
 
-    ``transport`` is a ``transport_factory``: the mock sits *inside*
-    GatewayTransport, so it observes the final request — after the path
-    rewrite, headers, query and hooks — exactly what the gateway (or vendor
-    endpoint) would receive. A non-2xx reply makes ``ai`` raise before it tries
-    to parse a stream, so a test only has to get the request out and inspect it.
+    ``transport`` is a ``transport_factory``: the mock sits inside the
+    GatewayTransport, so it sees the request as it leaves, after the URL
+    rewrite, the headers, the query and the hooks. A reply that is not a
+    success makes ``ai`` raise before it reads a stream, so a test only has to
+    get the request out and look at it.
     """
 
     def __init__(self) -> None:

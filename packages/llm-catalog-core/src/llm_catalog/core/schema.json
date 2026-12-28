@@ -1,242 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$defs": {
-    "EnvVarRef": {
-      "additionalProperties": false,
-      "description": "A reference to an environment variable, read lazily at first use.",
-      "properties": {
-        "envVarName": {
-          "minLength": 1,
-          "title": "Envvarname",
-          "type": "string"
-        }
-      },
-      "required": [
-        "envVarName"
-      ],
-      "title": "EnvVarRef",
-      "type": "object"
-    },
-    "Gateway": {
-      "additionalProperties": false,
-      "description": "Where the gateway lives, its key, its transport extras, and its topology.\n\n``api_key`` is a literal string or ``{\"envVarName\": \"...\"}``; when omitted,\nthe ``AI_GATEWAY_API_KEY`` environment variable is read instead (matching\nai-sdk-catalog). ``headers``/``query`` apply to every request to the\ngateway (all backends); an inline header value may embed the gateway key\nvia ``{apiKey}``.",
-      "properties": {
-        "baseURL": {
-          "minLength": 1,
-          "title": "Baseurl",
-          "type": "string"
-        },
-        "apiKey": {
-          "anyOf": [
-            {
-              "minLength": 1,
-              "type": "string"
-            },
-            {
-              "$ref": "#/$defs/EnvVarRef"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Apikey"
-        },
-        "headers": {
-          "anyOf": [
-            {
-              "additionalProperties": {
-                "anyOf": [
-                  {
-                    "minLength": 1,
-                    "type": "string"
-                  },
-                  {
-                    "$ref": "#/$defs/EnvVarRef"
-                  }
-                ]
-              },
-              "propertyNames": {
-                "minLength": 1
-              },
-              "type": "object"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Headers"
-        },
-        "query": {
-          "anyOf": [
-            {
-              "additionalProperties": {
-                "type": "string"
-              },
-              "propertyNames": {
-                "minLength": 1
-              },
-              "type": "object"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Query"
-        },
-        "backends": {
-          "additionalProperties": {
-            "$ref": "#/$defs/GatewayBackend"
-          },
-          "propertyNames": {
-            "minLength": 1
-          },
-          "title": "Backends",
-          "type": "object"
-        }
-      },
-      "required": [
-        "baseURL",
-        "backends"
-      ],
-      "title": "Gateway",
-      "type": "object"
-    },
-    "GatewayBackend": {
-      "additionalProperties": false,
-      "description": "One upstream backend on the gateway.\n\nBackends live in a map under a key of your choice, so the same vendor can\nappear more than once (e.g. two regions); each model picks its backend by\nthat key via ``backend``.\n\n``path_template`` is the path (relative to the gateway ``base_url``) the\ngateway expects, with ``{slug}`` (the model) and \u2014 for a ``google``\nbackend, whose model lives in the URL \u2014 ``{action}`` (the operation)\nplaceholders. ``action_map`` (google only) renames an operation to the\ngateway's name (e.g. ``streamGenerateContent`` ->\n``customStreamGenerateContent``); operations not listed pass through\nunchanged. ``name``, ``supportsStructuredOutputs`` and ``includeUsage``\n(inherited) are openai-compatible only, with the same meaning as in a\ndirect vendor block. ``headers``/``query`` apply to this backend only,\nmerged over the gateway-level ones (backend wins per name).",
-      "properties": {
-        "name": {
-          "anyOf": [
-            {
-              "minLength": 1,
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Name"
-        },
-        "supportsStructuredOutputs": {
-          "anyOf": [
-            {
-              "type": "boolean"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Supportsstructuredoutputs"
-        },
-        "includeUsage": {
-          "anyOf": [
-            {
-              "type": "boolean"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Includeusage"
-        },
-        "vendor": {
-          "enum": [
-            "anthropic",
-            "openai",
-            "openai-compatible",
-            "mistral",
-            "cohere",
-            "groq",
-            "xai",
-            "deepseek",
-            "perplexity",
-            "google"
-          ],
-          "title": "Vendor",
-          "type": "string"
-        },
-        "pathTemplate": {
-          "minLength": 1,
-          "title": "Pathtemplate",
-          "type": "string"
-        },
-        "actionMap": {
-          "anyOf": [
-            {
-              "additionalProperties": {
-                "type": "string"
-              },
-              "type": "object"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Actionmap"
-        },
-        "headers": {
-          "anyOf": [
-            {
-              "additionalProperties": {
-                "anyOf": [
-                  {
-                    "minLength": 1,
-                    "type": "string"
-                  },
-                  {
-                    "$ref": "#/$defs/EnvVarRef"
-                  }
-                ]
-              },
-              "propertyNames": {
-                "minLength": 1
-              },
-              "type": "object"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Headers"
-        },
-        "query": {
-          "anyOf": [
-            {
-              "additionalProperties": {
-                "type": "string"
-              },
-              "propertyNames": {
-                "minLength": 1
-              },
-              "type": "object"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Query"
-        }
-      },
-      "required": [
-        "vendor",
-        "pathTemplate"
-      ],
-      "title": "GatewayBackend",
-      "type": "object"
-    },
     "JsonValue": {},
     "ModelCapabilities": {
       "additionalProperties": false,
-      "description": "Python-side capability hints, namespaced under ``capabilities:``.\n\nThis is the one llm-catalog extension over the ai-sdk-catalog schema. It\ntells the adapters how to drive a model (structured-output mode, grounding\ntools) without hardcoding anything gateway-specific.\n\nai-sdk-catalog 0.7+ validates strictly and **rejects** unknown keys, so a\nconfig that sets ``capabilities`` no longer validates on the TypeScript\nside. Keep it out of a shared file (the defaults below then apply) and use\nit only in Python-only configs.",
+      "description": "How the adapters drive a model: the one key this side adds to the format.\n\n``ai-sdk-catalog`` refuses unknown keys, so a config that sets\n``capabilities`` no longer validates there. Keep it out of a shared file\n(the defaults below then apply) and use it in Python-only configs.",
       "properties": {
         "structuredOutput": {
           "default": "native",
@@ -266,7 +34,7 @@
     },
     "ModelCost": {
       "additionalProperties": false,
-      "description": "A model's price sheet, mirroring ai-sdk-catalog's ``ModelCost``.\n\nPrices are in the billing buckets of models.dev (https://models.dev, the\ncommunity model database): **USD per 1 million tokens**, one price per\nbucket, spelled in this config's own camelCase (models.dev writes\n``cache_read``/``cache_write``). ``input`` prices the *non-cached* input \u2014\ncache reads and writes are their own buckets \u2014 so with token counts kept\nin the same four buckets, a run's cost is the plain dot product:\nsum of ``tokens[bucket] * cost[bucket] / 1e6``. Every field is optional;\nan absent bucket has no price. A model that omits ``cost`` entirely gets\nthe embedded models.dev sheet for its vendor and id when one exists (see\n:class:`ModelEntry`); a ``cost`` still absent after that reads as\n\"unknown or free\" \u2014 local models simply have no sheet. This is\ndeclarative metadata: nothing here computes with it, it is read back from\nthe resolved model for the app's own cost accounting.",
+      "description": "What one model run costs, in the billing buckets of models.dev.\n\n**USD per 1 million tokens**, one price per bucket. ``input`` prices the\nnon-cached input; cache reads and writes are their own buckets, so with\ntoken counts kept in the same four buckets a run's cost is the sum of\n``tokens[bucket] * cost[bucket] / 1e6``. The catalog never computes with\nit: it is read back through :meth:`~llm_catalog.core.Catalog.describe`.",
       "properties": {
         "input": {
           "anyOf": [
@@ -330,31 +98,9 @@
     },
     "ModelEntry": {
       "additionalProperties": false,
-      "description": "One model a provider serves.\n\n``api`` picks the call surface for vendors that have more than one\n(``responses`` | ``chat`` | ``completion``); omit it for the vendor's\ndefault (Responses for OpenAI, Chat Completions for an OpenAI-compatible\nserver). ``backend``/``slug`` apply to gateway providers only (the\n``gateway.backends`` key that serves the model, and the path segment when\nit differs from ``id``). ``cost`` is the model's price sheet (see\n:class:`ModelCost`) \u2014 declarative metadata, read back from the resolved\nmodel for the app's own cost accounting. Omitted, it is filled from an\nembedded models.dev snapshot when the model's vendor and id are known\nthere; an explicit ``cost`` always wins. The schema keeps every field\noptional; :class:`CatalogConfig`'s validator enforces that the right ones\nare present for the provider's kind.",
+      "description": "What the config says about one model.\n\nListing a model is only needed to say something about it.",
       "properties": {
-        "id": {
-          "minLength": 1,
-          "title": "Id",
-          "type": "string"
-        },
-        "api": {
-          "anyOf": [
-            {
-              "enum": [
-                "responses",
-                "chat",
-                "completion"
-              ],
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Api"
-        },
-        "backend": {
+        "route": {
           "anyOf": [
             {
               "minLength": 1,
@@ -365,7 +111,20 @@
             }
           ],
           "default": null,
-          "title": "Backend"
+          "title": "Route"
+        },
+        "as": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "As"
         },
         "slug": {
           "anyOf": [
@@ -379,6 +138,19 @@
           ],
           "default": null,
           "title": "Slug"
+        },
+        "api": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Api"
         },
         "settings": {
           "anyOf": [
@@ -403,18 +175,23 @@
           "default": null
         },
         "capabilities": {
-          "$ref": "#/$defs/ModelCapabilities"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelCapabilities"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
-      "required": [
-        "id"
-      ],
       "title": "ModelEntry",
       "type": "object"
     },
     "ModelSettings": {
       "additionalProperties": false,
-      "description": "Default AI SDK call settings, mirroring ai-sdk-catalog's ``ModelSettings``.\n\nThey are defaults the adapters bake into the model they build, so anything\nset here can also be overridden per call. Every field is optional; unknown\nkeys are rejected (strict, like the TypeScript side).",
+      "description": "Default call settings, in the AI SDK's names.\n\nThey are defaults the adapters bake into the model they build, so anything\nset here can still be overridden per call. Every field is optional.",
       "properties": {
         "maxOutputTokens": {
           "anyOf": [
@@ -540,105 +317,9 @@
     },
     "Provider": {
       "additionalProperties": false,
-      "description": "A provider and the models it serves.\n\nExactly one kind:\n\n* **direct** \u2014 no ``gateway`` block. Its vendor is ``vendor`` (string\n  shorthand or a :class:`VendorBlock`), defaulting to ``id``.\n* **gateway** \u2014 a ``gateway`` block routes it through your own gateway\n  (its models then require a ``backend``). ``vendor`` must not be set.\n\n``settings`` are provider-level call defaults; each model's own\n``settings`` are merged on top (model wins).",
+      "description": "A provider: one place models are reached at.\n\nIts own fields describe that place. When several vendors' APIs live behind\nit (a gateway), each gets an entry under ``routes``, which takes over the\nprovider's fields and overrides the ones it states.",
       "properties": {
-        "id": {
-          "minLength": 1,
-          "title": "Id",
-          "type": "string"
-        },
         "vendor": {
-          "anyOf": [
-            {
-              "enum": [
-                "anthropic",
-                "openai",
-                "openai-compatible",
-                "mistral",
-                "cohere",
-                "groq",
-                "xai",
-                "deepseek",
-                "perplexity",
-                "google"
-              ],
-              "type": "string"
-            },
-            {
-              "$ref": "#/$defs/VendorBlock"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Vendor"
-        },
-        "gateway": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Gateway"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "settings": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ModelSettings"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "models": {
-          "items": {
-            "$ref": "#/$defs/ModelEntry"
-          },
-          "minItems": 1,
-          "title": "Models",
-          "type": "array"
-        }
-      },
-      "required": [
-        "id",
-        "models"
-      ],
-      "title": "Provider",
-      "type": "object"
-    },
-    "RoleTarget": {
-      "additionalProperties": false,
-      "description": "A role's target, spelled out as an object.",
-      "properties": {
-        "provider": {
-          "minLength": 1,
-          "title": "Provider",
-          "type": "string"
-        },
-        "model": {
-          "minLength": 1,
-          "title": "Model",
-          "type": "string"
-        }
-      },
-      "required": [
-        "provider",
-        "model"
-      ],
-      "title": "RoleTarget",
-      "type": "object"
-    },
-    "VendorBlock": {
-      "additionalProperties": false,
-      "description": "A direct provider's vendor: which bundled vendor backs it, plus overrides.\n\nEverything is optional \u2014 ``id`` defaults to the provider's own id, and with\nno overrides the vendor SDK's defaults apply (its endpoint, its key env\nvar). The string shorthand ``\"vendor\": \"x\"`` means ``{\"id\": \"x\"}``.\n\n``name``, ``supportsStructuredOutputs`` and ``includeUsage`` (inherited)\nare options of the ``openai-compatible`` vendor only.",
-      "properties": {
-        "name": {
           "anyOf": [
             {
               "minLength": 1,
@@ -649,55 +330,7 @@
             }
           ],
           "default": null,
-          "title": "Name"
-        },
-        "supportsStructuredOutputs": {
-          "anyOf": [
-            {
-              "type": "boolean"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Supportsstructuredoutputs"
-        },
-        "includeUsage": {
-          "anyOf": [
-            {
-              "type": "boolean"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Includeusage"
-        },
-        "id": {
-          "anyOf": [
-            {
-              "enum": [
-                "anthropic",
-                "openai",
-                "openai-compatible",
-                "mistral",
-                "cohere",
-                "groq",
-                "xai",
-                "deepseek",
-                "perplexity",
-                "google"
-              ],
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Id"
+          "title": "Vendor"
         },
         "baseURL": {
           "anyOf": [
@@ -719,9 +352,6 @@
               "type": "string"
             },
             {
-              "$ref": "#/$defs/EnvVarRef"
-            },
-            {
               "type": "null"
             }
           ],
@@ -732,15 +362,8 @@
           "anyOf": [
             {
               "additionalProperties": {
-                "anyOf": [
-                  {
-                    "minLength": 1,
-                    "type": "string"
-                  },
-                  {
-                    "$ref": "#/$defs/EnvVarRef"
-                  }
-                ]
+                "minLength": 1,
+                "type": "string"
               },
               "propertyNames": {
                 "minLength": 1
@@ -753,6 +376,38 @@
           ],
           "default": null,
           "title": "Headers"
+        },
+        "path": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Path"
+        },
+        "methods": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "propertyNames": {
+                "minLength": 1
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Methods"
         },
         "query": {
           "anyOf": [
@@ -771,14 +426,260 @@
           ],
           "default": null,
           "title": "Query"
+        },
+        "api": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Api"
+        },
+        "options": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "$ref": "#/$defs/JsonValue"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Options"
+        },
+        "settings": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "routes": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "$ref": "#/$defs/Route"
+              },
+              "propertyNames": {
+                "minLength": 1
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Routes"
+        },
+        "models": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "$ref": "#/$defs/ModelEntry"
+              },
+              "propertyNames": {
+                "minLength": 1
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Models"
         }
       },
-      "title": "VendorBlock",
+      "title": "Provider",
+      "type": "object"
+    },
+    "RoleTable": {
+      "additionalProperties": false,
+      "description": "A role spelled out: its model, and the default call settings of that use.",
+      "properties": {
+        "model": {
+          "pattern": "^[^:]+:.",
+          "title": "Model",
+          "type": "string"
+        },
+        "settings": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "model"
+      ],
+      "title": "RoleTable",
+      "type": "object"
+    },
+    "Route": {
+      "additionalProperties": false,
+      "description": "Where one vendor's API is, and how it is reached.\n\nIn ``baseURL``, ``apiKey``, ``headers``, ``query`` and ``options``,\n``{env:NAME}`` stands for a value looked up by name when a model is\nresolved.",
+      "properties": {
+        "vendor": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Vendor"
+        },
+        "baseURL": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Baseurl"
+        },
+        "apiKey": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Apikey"
+        },
+        "headers": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "propertyNames": {
+                "minLength": 1
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Headers"
+        },
+        "path": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Path"
+        },
+        "methods": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "propertyNames": {
+                "minLength": 1
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Methods"
+        },
+        "query": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "propertyNames": {
+                "minLength": 1
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Query"
+        },
+        "api": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Api"
+        },
+        "options": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "$ref": "#/$defs/JsonValue"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Options"
+        }
+      },
+      "title": "Route",
       "type": "object"
     }
   },
   "additionalProperties": false,
-  "description": "The whole catalog: providers plus the roles an app references.\n\nStructural validation lives in the field schemas; whole-config invariants\n(uniqueness, provider-kind coherence, gateway/backend coherence,\nreferential integrity) live in the ``model_validator`` below, where the\nfull object is available. Every issue is collected before raising, so one\nround trip surfaces them all.",
+  "description": "A config: which providers there are, and which model each role uses.\n\nThe shape is checked by the fields; what reaches from one part to another\n(a role to its provider, a model to its route) by the validator below.\nEvery complaint is collected before raising, each with where it is.",
   "properties": {
     "$schema": {
       "anyOf": [
@@ -793,27 +694,40 @@
       "title": "$Schema"
     },
     "providers": {
-      "items": {
+      "additionalProperties": {
         "$ref": "#/$defs/Provider"
       },
-      "minItems": 1,
+      "propertyNames": {
+        "minLength": 1
+      },
       "title": "Providers",
-      "type": "array"
+      "type": "object"
     },
     "roles": {
-      "additionalProperties": {
-        "anyOf": [
-          {
-            "pattern": "^[^:]+:.",
-            "type": "string"
+      "anyOf": [
+        {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "pattern": "^[^:]+:.",
+                "type": "string"
+              },
+              {
+                "$ref": "#/$defs/RoleTable"
+              }
+            ]
           },
-          {
-            "$ref": "#/$defs/RoleTarget"
-          }
-        ]
-      },
-      "title": "Roles",
-      "type": "object"
+          "propertyNames": {
+            "minLength": 1
+          },
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Roles"
     }
   },
   "required": [
