@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """LiteLLM adapter for llm-catalog.
 
-Setup is explicit: call :func:`register` once to wire the module-level
-:data:`handler` into LiteLLM for every provider id in your catalog config.
+Call :func:`register` once to wire the module-level :data:`handler` into
+LiteLLM for every provider of your catalog config.
 
     from llm_catalog.litellm import register
 
@@ -12,7 +12,7 @@ Setup is explicit: call :func:`register` once to wire the module-level
     import litellm
     litellm.completion(model="examplegw/fast", messages=[...])
 
-The same :data:`handler` instance is referenced by the proxy config via
+A proxy config names the same :data:`handler` as
 ``custom_handler: llm_catalog.litellm.handler``; the proxy does not need
 :func:`register`.
 
@@ -23,112 +23,70 @@ import warnings
 from typing import Any
 
 import litellm
+from litellm.types.utils import LlmProviders
 
 from .custom_llm import CONFIG_ENV_VAR, ChatCatalogLLM
 
 __all__ = [
     "CONFIG_ENV_VAR",
     "ChatCatalogLLM",
-    "ProviderIdCollisionWarning",
+    "ProviderNameCollisionWarning",
     "handler",
     "register",
 ]
 
 
-class ProviderIdCollisionWarning(UserWarning):
-    """A provider ``id`` collides with a built-in LiteLLM provider name.
+class ProviderNameCollisionWarning(UserWarning):
+    """A provider has the name of a built-in LiteLLM provider.
 
-    LiteLLM silently bypasses a ``custom_provider_map`` entry whose name clashes
-    with a built-in provider (upstream issue #23352). We surface this as a
-    warning at :func:`register` time so the collision is caught before it
-    manifests as a confusing routing bug.
+    LiteLLM passes over a ``custom_provider_map`` entry whose name is one of
+    its built-in providers (upstream issue #23352), so :func:`register` says
+    so before it shows as a call that went somewhere else.
 
-    Note the collision only matters for this adapter's ``custom_provider_map``
-    routing: a *direct* provider naturally named after its vendor (e.g. a plain
-    ``{"id": "openai"}``) is perfectly valid config — but calls routed via
-    ``litellm.completion("openai/...")`` will hit LiteLLM's built-in provider,
-    not this handler, so the catalog's overrides would be ignored.
+    The config itself is fine: a provider at its vendor's own endpoint is
+    naturally named after the vendor (``"openai": {}``). But
+    ``litellm.completion("openai/...")`` is then served by LiteLLM's built-in
+    provider and not by this handler, so what the catalog says about that
+    provider is not applied. A role that points at it is still served by this
+    handler, under the name of any provider that does not collide.
     """
 
 
-# Built-in LiteLLM provider names. A custom provider id that collides with one
-# of these is silently bypassed by LiteLLM's custom_provider_map (upstream issue
-# #23352), so register() warns. This list is intentionally conservative — it
-# covers the common built-ins; it does not need to be exhaustive to be useful.
+# The names of LiteLLM's built-in providers.
 _LITELLM_BUILTIN_PROVIDERS: frozenset[str] = frozenset(
-    {
-        "openai",
-        "azure",
-        "azure_ai",
-        "anthropic",
-        "bedrock",
-        "vertex_ai",
-        "vertex_ai_beta",
-        "gemini",
-        "google",
-        "palm",
-        "cohere",
-        "cohere_chat",
-        "mistral",
-        "groq",
-        "xai",
-        "deepseek",
-        "perplexity",
-        "ollama",
-        "ollama_chat",
-        "openrouter",
-        "fireworks_ai",
-        "together_ai",
-        "deepinfra",
-        "cerebras",
-        "replicate",
-        "huggingface",
-        "nlp_cloud",
-        "ai21",
-        "voyage",
-        "databricks",
-        "watsonx",
-        "sagemaker",
-        "cloudflare",
-        "nvidia_nim",
-        "sambanova",
-    }
+    provider.value for provider in LlmProviders
 )
 
-# The single shared instance: registered by register() and referenced by the proxy.
+# The one shared instance: register() wires it in, and a proxy config names it.
 handler = ChatCatalogLLM()
 
-# Provider ids we've already wired, so register() is idempotent across calls.
+# The providers already wired in, so register() can be called again.
 _registered: set[str] = set()
 
 
 def register() -> None:
-    """Register :data:`handler` for each provider id in the catalog.
+    """Register :data:`handler` for each provider of the catalog.
 
-    Loads the catalog config JSON (via ``LLM_CATALOG_CONFIG``, else the
-    default ``ai-sdk-catalog.json``, else the legacy ``llm-catalog.json``)
-    and adds a ``custom_provider_map`` entry per provider
-    id. Idempotent: calling it repeatedly is safe and adds nothing the second
-    time. Raises if no catalog can be loaded, so a misconfigured setup fails
-    loudly rather than silently. A provider id that collides with a built-in
-    LiteLLM provider name triggers a :class:`ProviderIdCollisionWarning`.
+    Reads the config JSON (the file the ``LLM_CATALOG_CONFIG`` environment
+    variable names, or ``ai-sdk-catalog.json`` in the current directory) and
+    adds a ``custom_provider_map`` entry for each provider. Calling it again
+    adds nothing. It raises when no config can be read, so a setup that is
+    wrong fails here and not at the first call. A provider with the name of a
+    built-in LiteLLM provider gets a :class:`ProviderNameCollisionWarning`.
     """
     catalog = handler.get_catalog()
     existing = {entry.get("provider") for entry in litellm.custom_provider_map}
-    for provider in catalog.config.providers:
-        pid = provider.id
-        if pid in _LITELLM_BUILTIN_PROVIDERS:
+    for name in catalog.providers():
+        if name in _LITELLM_BUILTIN_PROVIDERS:
             warnings.warn(
-                f'Provider id "{pid}" collides with a built-in LiteLLM provider '
-                "name; LiteLLM may silently bypass the custom handler (issue "
-                f'#23352). Calls to "{pid}/..." will use LiteLLM\'s built-in '
-                "provider, ignoring this catalog's config for it.",
-                ProviderIdCollisionWarning,
+                f'Provider "{name}" has the name of a built-in LiteLLM provider, '
+                "which LiteLLM uses in place of this handler (issue #23352): "
+                f'"{name}/..." is served by LiteLLM\'s own provider, and what '
+                "the catalog says about it is not applied.",
+                ProviderNameCollisionWarning,
                 stacklevel=2,
             )
-        if pid in _registered or pid in existing:
-            _registered.add(pid)
-            continue
-        entry: Any = {"provider": pid, "custom_handler": handler}
-        litellm.custom_provider_map.append(entry)
-        _registered.add(pid)
+        if name not in _registered and name not in existing:
+            entry: Any = {"provider": name, "custom_handler": handler}
+            litellm.custom_provider_map.append(entry)
+        _registered.add(name)

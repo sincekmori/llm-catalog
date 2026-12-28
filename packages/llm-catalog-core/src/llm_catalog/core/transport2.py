@@ -7,8 +7,8 @@ AI, the AI SDK for Python). It needs the optional dependency: install
 ``llm-catalog-core[httpx2]``. The classes mirror
 :mod:`llm_catalog.core.transport` (the ``httpx`` flavour) one-to-one.
 
-What the transport rewrites, and how the ``{slug}`` placeholder is filled, is
-described once in :mod:`llm_catalog.core._rewrite`, which both flavours share.
+What the transport rewrites is described once in
+:mod:`llm_catalog.core._rewrite`, which both flavours share.
 """
 
 from collections.abc import Callable
@@ -40,7 +40,7 @@ class GatewayTransport(
     RewriteMixin[httpx2.AsyncBaseTransport, httpx2.Headers, httpx2.Request],
     httpx2.AsyncBaseTransport,
 ):
-    """Async transport that adapts vendor requests to the configured layout."""
+    """Async transport that sends a vendor SDK's requests to the gateway's layout."""
 
     _http = httpx2
 

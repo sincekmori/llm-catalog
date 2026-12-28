@@ -1,38 +1,35 @@
 # Copyright 2026 Shinsuke Mori
 # SPDX-License-Identifier: Apache-2.0
-"""Build native AI SDK for Python models from a catalog.
+"""Build models of the AI SDK for Python from a catalog.
 
-:class:`AISDKCatalog` wraps the core :class:`~llm_catalog.core.Catalog` and, for
-a given role/key, constructs an ``ai.Model`` bound to the right provider and
-wire protocol. A **gateway** model gets an ``httpx2.AsyncClient`` whose
-transport is the core :class:`~llm_catalog.core.transport2.GatewayTransport`
-(path rewriting plus the declarative ``headers``/``query``); a **direct** model
-calls the vendor's own endpoint (or the vendor block's ``baseURL``), with the
-same transport applying only the declarative extras. Nothing gateway-specific
-is hardcoded — every quirk comes from the catalog config.
+:class:`AISDKCatalog` wraps the core :class:`~llm_catalog.core.Catalog` and
+builds, for a role or an address, an ``ai.Model`` bound to the right provider
+and protocol. Each model gets an ``httpx2.AsyncClient`` whose transport is the
+core :class:`~llm_catalog.core.transport2.GatewayTransport`, which sends the
+requests to the gateway's layout and sets the config's ``headers`` and
+``query``. Nothing about any one gateway is written here: all of it comes from
+the config.
 
-The AI SDK for Python (``ai``) is in public beta, so everything that touches it
-lives in this one module and uses only its documented surface:
+The AI SDK for Python (``ai``) is in public beta, so everything that touches
+it lives in this one module and uses only its documented surface:
 ``ai.get_provider`` (with ``base_url`` / ``api_key`` / ``client``), ``ai.Model``
-(with an explicit ``protocol``), the three exported wire protocols, and
-``ai.InferenceRequestParams``. The official OpenAI / Anthropic SDK clients are
-built by ``ai`` itself from the ``httpx2`` client handed to it; this module
-never imports those SDKs.
+(with an explicit ``protocol``), the three exported protocols, and
+``ai.InferenceRequestParams``. ``ai`` builds the official OpenAI / Anthropic
+SDK clients itself from the ``httpx2`` client handed to it; this module never
+imports those SDKs.
 
-Vendors and call surfaces
--------------------------
-``ai`` speaks three wire protocols directly — Anthropic Messages, OpenAI
-Responses and OpenAI Chat Completions — which covers the ``anthropic``,
-``openai`` and ``openai-compatible`` vendors (see ``_SURFACES``). Any other
-vendor, and any ``api`` a vendor does not offer here, raises
-:class:`~llm_catalog.core.errors.LLMCatalogError` when the model is built;
-nothing is silently routed to a different API. The other vendors of the shared
-schema (``google``, ``mistral``, ``groq``, ...) have no native protocol in
-``ai``; declare an endpoint that speaks Chat Completions as an
-``openai-compatible`` vendor (or backend) instead.
+Vendors and APIs
+----------------
+``ai`` speaks Anthropic Messages, OpenAI Responses and OpenAI Chat
+Completions, which covers the ``anthropic`` and ``openai`` vendors (see
+``_APIS``). A server that speaks OpenAI's API is the ``openai`` vendor at
+another ``baseURL``, with ``"api": "chat"`` when it only has Chat Completions.
+Any other vendor, and any ``api`` a vendor does not offer here, raises
+:class:`~llm_catalog.core.errors.LLMCatalogError` when the model is built:
+nothing is sent to another API than the one the config names.
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Any, Self
@@ -42,7 +39,7 @@ import httpx2
 from ai.providers.anthropic import AnthropicMessagesProtocol
 from ai.providers.openai import OpenAIChatCompletionsProtocol, OpenAIResponsesProtocol
 
-from llm_catalog.core import Catalog, CatalogConfig, ResolvedModel
+from llm_catalog.core import Catalog, CatalogConfig, Lookup, ModelInfo, ResolvedModel
 from llm_catalog.core.errors import LLMCatalogError
 from llm_catalog.core.transport2 import BodyRewrite, GatewayTransport, HeaderRewrite
 
@@ -50,64 +47,106 @@ __all__ = ["AISDKCatalog"]
 
 
 @dataclass(frozen=True)
-class _Surface:
-    """One of ``ai``'s wire protocols and how this adapter drives it."""
+class _Api:
+    """One of the APIs ``ai`` speaks, and how this adapter drives it."""
 
-    # Which official SDK `ai` wraps ("openai" / "anthropic"). It only selects
-    # the SDK: the endpoint, key and transport come from the catalog.
+    # Which of `ai`'s providers sends the requests ("openai" / "anthropic").
+    # It only picks the SDK: the address, the key and the transport come from
+    # the catalog.
     provider_id: str
     protocol: type[ai.ProviderProtocol[Any]]
-    # The API's own name for stop sequences (`ai` has no typed parameter, so
-    # they travel as an extra body field); None when the API has none.
-    stop_field: str | None
+    # What the SDK puts between its base URL and its paths, where the
+    # TypeScript SDK keeps it in the base URL. `ai` sends through the official
+    # Python SDKs: Anthropic's posts to "/v1/messages", OpenAI's to
+    # "/responses" and "/chat/completions".
+    sdk_root: str
+    # The settings that travel as fields of the request body, with the API's
+    # own names for them, because `ai` cannot hand them to the SDK. It has no
+    # parameter for stop sequences. And it passes the sampling settings to
+    # Anthropic's SDK as arguments, which that SDK no longer takes
+    # (`anthropic` 1.17), so the call would fail before a request is sent.
+    body_fields: Mapping[str, str]
 
 
-_MESSAGES = _Surface("anthropic", AnthropicMessagesProtocol, "stop_sequences")
-_RESPONSES = _Surface("openai", OpenAIResponsesProtocol, None)
-_CHAT = _Surface("openai", OpenAIChatCompletionsProtocol, "stop")
+_MESSAGES = _Api(
+    "anthropic",
+    AnthropicMessagesProtocol,
+    "/v1",
+    {
+        "temperature": "temperature",
+        "topP": "top_p",
+        "topK": "top_k",
+        "stopSequences": "stop_sequences",
+    },
+)
+_RESPONSES = _Api("openai", OpenAIResponsesProtocol, "", {})
+_CHAT = _Api("openai", OpenAIChatCompletionsProtocol, "", {"stopSequences": "stop"})
 
-# vendor -> `api` (None when omitted) -> surface. The defaults and aliases
-# follow ai-sdk-catalog: OpenAI defaults to the Responses API, an
-# OpenAI-compatible server only speaks Chat Completions, and a single-surface
-# vendor (Anthropic) exposes "chat" as an alias of its one surface.
-_SURFACES: dict[str, dict[str | None, _Surface]] = {
-    "anthropic": {None: _MESSAGES, "chat": _MESSAGES},
-    "openai": {None: _RESPONSES, "responses": _RESPONSES, "chat": _CHAT},
-    "openai-compatible": {None: _CHAT, "chat": _CHAT},
+# vendor -> `api` (None when left out) -> the API that serves it. The names
+# are the ones ai-sdk-catalog takes, where `api` is a method of the vendor's
+# TypeScript provider: Anthropic's provider has one API under three names, and
+# OpenAI's default is the Responses API.
+_APIS: dict[str, dict[str | None, _Api]] = {
+    "anthropic": {
+        None: _MESSAGES,
+        "languageModel": _MESSAGES,
+        "messages": _MESSAGES,
+        "chat": _MESSAGES,
+    },
+    "openai": {
+        None: _RESPONSES,
+        "languageModel": _RESPONSES,
+        "responses": _RESPONSES,
+        "chat": _CHAT,
+    },
 }
 
 
-def _surface(rm: ResolvedModel) -> _Surface:
-    """Pick the wire protocol for a resolved model, or raise."""
-    by_api = _SURFACES.get(rm.vendor)
-    if by_api is None:
-        # The config schema accepts every ai-sdk-catalog vendor so a shared
-        # file validates as-is; this adapter can only drive the ones `ai` has
-        # a native wire protocol for.
+def _api(model: ModelInfo) -> _Api:
+    """Pick the API that serves a model, or raise."""
+    by_name = _APIS.get(model.vendor)
+    if by_name is None:
         raise LLMCatalogError(
-            f'Vendor "{rm.vendor}" (model "{rm.key}") is not supported by the AI '
-            f"SDK for Python adapter. Supported vendors: {sorted(_SURFACES)}. An "
-            "endpoint that speaks Chat Completions can be declared as an "
-            '"openai-compatible" vendor instead.'
+            f'Model "{model.key}" has the vendor "{model.vendor}", which the AI '
+            "SDK for Python adapter cannot drive. It drives "
+            + " and ".join(f'"{vendor}"' for vendor in _APIS)
+            + '. A server that speaks OpenAI\'s API is the "openai" vendor at '
+            'another "baseURL".'
         )
-    surface = by_api.get(rm.api)
-    if surface is None:
-        offered = sorted(api for api in by_api if api is not None)
+    api = by_name.get(model.api)
+    if api is None:
+        offered = ", ".join(f'"{name}"' for name in by_name if name is not None)
         raise LLMCatalogError(
-            f'Model "{rm.key}" sets api="{rm.api}", which the "{rm.vendor}" vendor '
-            "does not offer in the AI SDK for Python adapter (omit it, or use one "
-            f"of {offered})."
+            f'Model "{model.key}" sets api="{model.api}", which the AI SDK for '
+            f'Python adapter does not offer for the vendor "{model.vendor}". '
+            f"Leave it out, or use one of {offered}."
         )
-    return surface
+    return api
 
 
-def _to_params(rm: ResolvedModel) -> ai.InferenceRequestParams:
-    """Translate the merged catalog settings into ``ai`` request params.
+def _to_params(model: ModelInfo) -> ai.InferenceRequestParams:
+    """Translate a model's default call settings into ``ai`` request params.
 
-    ``providerOptions`` is skipped: its entries are options of the TypeScript
-    AI SDK providers and have no counterpart in ``ai``'s wire protocols.
+    ``providerOptions`` is passed over: its entries are options of the
+    TypeScript AI SDK's providers, which ``ai`` has no counterpart for.
     """
-    settings = rm.settings
+    api = _api(model)
+    body = {
+        field: model.settings[key]
+        for key, field in api.body_fields.items()
+        if key in model.settings
+    }
+    settings = {
+        key: value
+        for key, value in model.settings.items()
+        if key not in api.body_fields
+    }
+    if "stopSequences" in settings:
+        raise LLMCatalogError(
+            f'Model "{model.key}" sets "stopSequences", but the OpenAI Responses '
+            "API has no parameter for stop sequences. Drop the setting, or use "
+            'api="chat".'
+        )
     samplers: list[Any] = []
     if "temperature" in settings:
         samplers.append(
@@ -135,63 +174,72 @@ def _to_params(rm: ResolvedModel) -> ai.InferenceRequestParams:
         kwargs["sampling"] = {type(sampler): sampler for sampler in samplers}
     if "maxOutputTokens" in settings:
         kwargs["output"] = ai.OutputParams(max_tokens=settings["maxOutputTokens"])
-    if "stopSequences" in settings:
-        stop_field = _surface(rm).stop_field
-        if stop_field is None:
-            raise LLMCatalogError(
-                f'Model "{rm.key}" sets "stopSequences", but the OpenAI Responses '
-                "API has no stop-sequence parameter. Drop the setting or use "
-                'api="chat".'
-            )
-        kwargs["extra_body"] = {stop_field: settings["stopSequences"]}
+    if body:
+        kwargs["extra_body"] = body
     return ai.InferenceRequestParams(**kwargs)
 
 
 class AISDKCatalog:
-    """A thin AI SDK for Python layer over the core :class:`Catalog`.
+    """Builds ``ai.Model`` objects from a catalog, by role or by address.
 
-    Accepts a ready :class:`Catalog`, or anything :class:`Catalog` itself
-    accepts — the mapping you parsed from your config JSON, or a validated
-    :class:`CatalogConfig`:
+    Give it the mapping you parsed from your config JSON, a validated
+    :class:`CatalogConfig`, or a ready :class:`Catalog`:
 
         config = json.loads(Path("ai-sdk-catalog.json").read_text("utf-8"))
         async with AISDKCatalog(config) as cat:
-            model = cat.model_for_role("fast")
-            params = cat.params_for_role("fast")
+            model = cat.model("fast")
+            params = cat.params("fast")
             async with ai.stream(model, messages, params=params) as stream:
                 ...
 
-    ``ai.Model`` carries no default call settings, so the catalog's merged
-    ``settings`` come back separately from :meth:`params_for_role` /
-    :meth:`params` as an ``ai.InferenceRequestParams`` to pass (or refine) per
-    call.
+    A model is asked for by a role (``"fast"``) or by its address
+    (``"openai:gpt-6-astra"``), as in the core.
 
-    Each model owns one ``httpx2`` client; models are built once and reused, and
-    :meth:`aclose` (or the ``async with`` form) closes every client this catalog
-    opened.
+    An ``ai.Model`` holds no default call settings, so the config's
+    ``settings`` come back from :meth:`params` as an
+    ``ai.InferenceRequestParams`` to pass, or to change, per call. A role may
+    bring settings of its own, so the params of a role and the params of the
+    address it names can differ.
 
-    ``header_rewrite`` / ``body_rewrite`` are passed through to every
-    :class:`~llm_catalog.core.transport2.GatewayTransport` this catalog builds
-    — the escape hatch for gateways that need a header tweaked or part of a
-    vendor payload adjusted. Both hooks run after the URL rewrite, so they can
-    target a specific gateway path via ``request.url``. They receive
-    ``httpx2`` objects (``httpx2.Headers`` / ``httpx2.Request``).
+    ``env`` and ``required_roles`` are passed on to the :class:`Catalog` built
+    here (see there). A ready :class:`Catalog` already has its own, so they
+    cannot be given with one.
+
+    Each model owns one ``httpx2`` client. A model is built once and reused,
+    and :meth:`aclose` (or the ``async with`` form) closes every client this
+    catalog opened.
+
+    ``header_rewrite`` and ``body_rewrite`` are passed on to every
+    :class:`~llm_catalog.core.transport2.GatewayTransport` built here: the way
+    out for a gateway that needs a header changed or part of a request body
+    adjusted. Both run after the URL is rewritten, so they can tell requests
+    apart by ``request.url``. They receive ``httpx2`` objects
+    (``httpx2.Headers`` / ``httpx2.Request``).
 
     ``transport_factory`` builds the network transport each
-    ``GatewayTransport`` wraps (default: ``httpx2.AsyncHTTPTransport``) — pass
-    one to route through a proxy, set mTLS or connection limits, or to
-    substitute ``httpx2.MockTransport`` in tests.
+    ``GatewayTransport`` wraps (default: ``httpx2.AsyncHTTPTransport``). Pass
+    one to go through a proxy, to set mTLS or connection limits, or to put
+    ``httpx2.MockTransport`` in its place in tests.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - keyword-only options
         self,
         catalog: Catalog | CatalogConfig | Mapping[str, Any],
         *,
+        env: Lookup | Mapping[str, str] | None = None,
+        required_roles: Sequence[str] | None = None,
         header_rewrite: HeaderRewrite | None = None,
         body_rewrite: BodyRewrite | None = None,
         transport_factory: Callable[[], httpx2.AsyncBaseTransport] | None = None,
     ) -> None:
-        self._catalog = catalog if isinstance(catalog, Catalog) else Catalog(catalog)
+        if not isinstance(catalog, Catalog):
+            catalog = Catalog(catalog, env=env, required_roles=required_roles)
+        elif env is not None or required_roles is not None:
+            raise TypeError(
+                '"env" and "required_roles" belong to the Catalog: pass them '
+                "where it is built."
+            )
+        self._catalog = catalog
         self._header_rewrite = header_rewrite
         self._body_rewrite = body_rewrite
         self._transport_factory = transport_factory or httpx2.AsyncHTTPTransport
@@ -200,24 +248,27 @@ class AISDKCatalog:
 
     @property
     def catalog(self) -> Catalog:
-        """The underlying runtime-agnostic catalog (for metadata queries)."""
+        """The catalog underneath, for what the config says about a model."""
         return self._catalog
 
-    def model_for_role(self, role: str) -> ai.Model:
-        """Return the ``ai.Model`` for a role."""
-        return self._model(self._catalog.resolve_role(role))
+    def model(self, model_id: str) -> ai.Model:
+        """Return the ``ai.Model`` behind a role or an address."""
+        info = self._catalog.describe(model_id)
+        model = self._models.get(info.key)
+        if model is None:
+            # What the config gets wrong is said before any value is looked
+            # up, and before a client is opened.
+            api = _api(info)
+            model = self._build(self._catalog.resolve(model_id), api)
+            self._models[info.key] = model
+        return model
 
-    def model(self, key: str) -> ai.Model:
-        """Return the ``ai.Model`` for a ``provider:model_id`` key."""
-        return self._model(self._catalog.resolve_key(key))
+    def params(self, model_id: str) -> ai.InferenceRequestParams:
+        """Return the default call settings of a role or an address.
 
-    def params_for_role(self, role: str) -> ai.InferenceRequestParams:
-        """Return the role's default call settings as ``ai`` request params."""
-        return _to_params(self._catalog.resolve_role(role))
-
-    def params(self, key: str) -> ai.InferenceRequestParams:
-        """Return a ``provider:model_id`` key's default call settings."""
-        return _to_params(self._catalog.resolve_key(key))
+        Asked by role, the role's own settings are on top of the model's.
+        """
+        return _to_params(self._catalog.describe(model_id))
 
     async def aclose(self) -> None:
         """Close every HTTP client this catalog opened and forget its models."""
@@ -239,33 +290,22 @@ class AISDKCatalog:
         """Close the HTTP clients on exit."""
         await self.aclose()
 
-    def _model(self, rm: ResolvedModel) -> ai.Model:
-        model = self._models.get(rm.key)
-        if model is None:
-            model = self._models[rm.key] = self._build(rm)
-        return model
-
-    def _build(self, rm: ResolvedModel) -> ai.Model:
-        # Resolve everything that can fail first, so an unsupported vendor/api
-        # or a missing key never leaves an opened client behind.
-        surface = _surface(rm)
-        # `base_url`/`api_key` are omitted when unset, so a direct provider
-        # falls back to `ai`'s own defaults (the vendor endpoint, its key env
-        # var — e.g. OPENAI_API_KEY). For a gateway model both are always
-        # present (the key defaults to AI_GATEWAY_API_KEY).
+    def _build(self, model: ResolvedModel, api: _Api) -> ai.Model:
+        # Left out, `ai` uses the vendor's own endpoint and reads the vendor's
+        # own variable for the key (OPENAI_API_KEY, ANTHROPIC_API_KEY).
         kwargs: dict[str, Any] = {}
-        if rm.base_url is not None:
-            kwargs["base_url"] = rm.base_url
-        api_key = rm.api_key()
-        if api_key is not None:
-            kwargs["api_key"] = api_key
+        if model.sdk_base_url is not None:
+            kwargs["base_url"] = model.sdk_base_url
+        if model.sdk_api_key is not None:
+            kwargs["api_key"] = model.sdk_api_key
         transport = GatewayTransport.for_model(
             self._transport_factory(),
-            rm,
+            model,
+            sdk_root=api.sdk_root,
             header_rewrite=self._header_rewrite,
             body_rewrite=self._body_rewrite,
         )
         client = httpx2.AsyncClient(transport=transport)
         self._clients.append(client)
-        provider = ai.get_provider(surface.provider_id, client=client, **kwargs)
-        return ai.Model(id=rm.model_id, provider=provider, protocol=surface.protocol())
+        provider = ai.get_provider(api.provider_id, client=client, **kwargs)
+        return ai.Model(id=model.sdk_id, provider=provider, protocol=api.protocol())

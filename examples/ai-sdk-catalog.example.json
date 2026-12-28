@@ -1,97 +1,76 @@
 {
   "$schema": "../packages/llm-catalog-core/src/llm_catalog/core/schema.json",
-  "providers": [
-    {
-      "id": "anthropic",
-      "models": [
-        {
-          "id": "claude-sonnet-5-5",
+  "providers": {
+    "anthropic": {
+      "models": {
+        "claude-sonnet-5-5": {
           "settings": {
             "temperature": 1
           }
         }
-      ]
+      }
     },
-    {
-      "id": "fireworks",
-      "vendor": {
-        "id": "openai-compatible",
-        "baseURL": "https://api.fireworks.example.invalid/inference/v1",
-        "apiKey": {
-          "envVarName": "FIREWORKS_API_KEY"
-        },
-        "name": "fireworks",
-        "supportsStructuredOutputs": true
+    "fireworks": {
+      "vendor": "openai",
+      "baseURL": "https://api.fireworks.example.invalid/inference/v1",
+      "apiKey": "{env:FIREWORKS_API_KEY}",
+      "api": "chat"
+    },
+    "examplegw": {
+      "baseURL": "https://gateway.example.invalid/base",
+      "apiKey": "{env:EXAMPLEGW_API_KEY}",
+      "headers": {
+        "Authorization": "Bearer {env:EXAMPLEGW_API_KEY}"
       },
-      "models": [
-        {
-          "id": "accounts/fireworks/models/gpt-oss-120b"
-        }
-      ]
-    },
-    {
-      "id": "examplegw",
-      "gateway": {
-        "baseURL": "https://gateway.example.invalid/base",
-        "apiKey": {
-          "envVarName": "EXAMPLEGW_API_KEY"
-        },
-        "headers": {
-          "Authorization": "Bearer {apiKey}"
-        },
-        "query": {
-          "api-version": "2026-01-01"
-        },
-        "backends": {
-          "claude": {
-            "vendor": "anthropic",
-            "pathTemplate": "anthropic/{slug}"
-          },
-          "gpt": {
-            "vendor": "openai",
-            "pathTemplate": "gpt/{slug}"
-          },
-          "gemini": {
-            "vendor": "google",
-            "pathTemplate": "gemini/{slug}:{action}",
-            "actionMap": {
-              "streamGenerateContent": "customStreamGenerateContent"
-            }
-          }
-        }
+      "query": {
+        "api-version": "2026-01-01"
       },
       "settings": {
         "temperature": 0
       },
-      "models": [
-        {
-          "id": "light-anthropic",
-          "backend": "claude",
+      "routes": {
+        "claude": {
+          "vendor": "anthropic",
+          "path": "anthropic/{model}"
+        },
+        "gpt": {
+          "vendor": "openai",
+          "path": "gpt/{model}",
+          "api": "chat"
+        },
+        "gemini": {
+          "vendor": "google",
+          "path": "gemini/{model}:{method}",
+          "methods": {
+            "streamGenerateContent": "customStreamGenerateContent"
+          }
+        }
+      },
+      "models": {
+        "light-anthropic": {
+          "route": "claude",
           "capabilities": {
             "structuredOutput": "tool"
           }
         },
-        {
-          "id": "light-openai",
-          "backend": "gpt",
-          "slug": "oai-light",
-          "api": "chat"
+        "light-openai": {
+          "route": "gpt",
+          "slug": "oai-light"
         },
-        {
-          "id": "search-google",
-          "backend": "gemini",
+        "search-google": {
+          "route": "gemini",
           "capabilities": {
             "multiStepTools": false,
-            "grounding": ["web_search", "url_context", "code_execution"]
+            "grounding": ["web_search"]
           }
         }
-      ]
+      }
     }
-  ],
+  },
   "roles": {
     "chat": "anthropic:claude-sonnet-5-5",
     "bulk": "fireworks:accounts/fireworks/models/gpt-oss-120b",
-    "fast": { "provider": "examplegw", "model": "light-openai" },
+    "fast": "examplegw:light-openai",
     "reasoning": "examplegw:light-anthropic",
     "search": "examplegw:search-google"
   }

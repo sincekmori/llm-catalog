@@ -24,7 +24,7 @@ dependencies = [
     # adapter is developed and tested against.
     # The `httpx2` extra brings the httpx2 flavour of GatewayTransport
     # (llm_catalog.core.transport2), added in core 0.9.
-    "llm-catalog-core[httpx2]>=0.10.0,<0.11",
+    "llm-catalog-core[httpx2]>=0.11.0,<0.12",
     # Floor at the first version whose create_async_httpx2_client accepts a
     # transport.
     "pydantic-ai>=2.61",

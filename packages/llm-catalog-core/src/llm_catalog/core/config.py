@@ -1,42 +1,32 @@
 # Copyright 2026 Shinsuke Mori
 # SPDX-License-Identifier: Apache-2.0
-"""Declarative catalog config schema and validation.
+"""The catalog config: its shape, and the references in it that must lead somewhere.
 
-This is the single source of truth for providers, the models they serve, and the
-roles an application references. It mirrors the TypeScript ``ai-sdk-catalog``
-(0.13) config so the *same* JSON file can drive both ecosystems: the camelCase
-keys (``baseURL``, ``envVarName``, ``pathTemplate``, ``actionMap``, ...) are
-accepted via Pydantic aliases, while ``populate_by_name`` also lets Python code
-build models with snake_case names.
+This is the format of the TypeScript ``ai-sdk-catalog`` (0.15), read here by
+the same rules, so that one JSON file drives both. A config holds
+``providers``, each a place models are reached at, and ``roles``, the names an
+app asks for a model by.
 
-A provider resolves in one of two ways here (mirroring ai-sdk-catalog's three,
-minus the code-level resolver):
+A provider's own fields (``vendor``, ``baseURL``, ``apiKey``, ``headers``,
+``path``, ``methods``, ``query``, ``api``, ``options``) describe one place.
+When several vendors' APIs live behind it (a gateway), each gets an entry
+under ``routes``, which takes over the provider's fields and overrides the
+ones it states. A model needs listing under ``models`` only to say something
+about it.
 
-* **direct** — no ``gateway`` block. Its vendor is ``vendor`` (string shorthand
-  or a :class:`VendorBlock`), defaulting to the provider ``id``, and the
-  adapters call the vendor's own endpoint (or the block's ``baseURL``).
-* **gateway** — a ``gateway`` block describes your own LLM gateway's topology
-  (``baseURL`` + free-form ``backends``); each model names its ``backend`` key.
+Every object is strict: an unknown key fails validation instead of being
+dropped. The camelCase keys of the file are accepted through aliases, and
+Python code may build the models with snake_case names. Nothing here touches
+the filesystem or the environment: ``{env:NAME}`` is filled in when a model is
+resolved (see :mod:`llm_catalog.core.env`).
 
-The documented config format is **JSON** (this package ships its JSON Schema as
-``schema.json``; see :func:`config_json_schema`). Nothing here touches the
-filesystem — read the file however you like and hand the parsed mapping to
-:class:`~llm_catalog.core.Catalog`, which validates it. To keep using YAML,
-parse it yourself (e.g. ``yaml.safe_load``) and pass the result the same way.
-
-Secrets never live in config: an ``apiKey`` is either a literal (local
-endpoints only) or ``{"envVarName": "..."}`` — the *name* of an environment
-variable, read lazily when the model is first used. Header values accept the
-same union, and an inline header value may embed the resolved key via the
-``{apiKey}`` placeholder.
-
-Every object is strict (``extra="forbid"``): an unknown key fails validation
-instead of being silently dropped, exactly like ai-sdk-catalog. The one
-extension is the Python-only ``capabilities`` block on a model — ai-sdk-catalog
-0.7+ rejects unknown keys, so keep ``capabilities`` out of a file shared with
-the TypeScript side (defaults then apply here).
+The one key this side adds is ``capabilities`` on a model. ``ai-sdk-catalog``
+refuses unknown keys, so keep it out of a file shared with TypeScript.
 """
 
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
 from pydantic import (
@@ -46,100 +36,83 @@ from pydantic import (
     JsonValue,
     StringConstraints,
     ValidationError,
+    field_validator,
     model_validator,
 )
 
 __all__ = [
-    "API_KEY_PLACEHOLDER",
-    "ApiKey",
     "CatalogConfig",
-    "EnvVarRef",
-    "Gateway",
-    "GatewayBackend",
-    "HeaderValue",
     "ModelCapabilities",
     "ModelCost",
     "ModelEntry",
     "ModelSettings",
+    "Place",
     "Provider",
-    "QueryParams",
-    "RequestHeaders",
-    "RoleRef",
-    "RoleTarget",
-    "VendorBlock",
-    "VendorName",
+    "Role",
+    "RoleTable",
+    "Route",
     "config_json_schema",
-    "parse_role_ref",
-    "vendor_block_of",
+    "layout_problem",
+    "merge",
+    "merge_configs",
+    "places_of",
+    "split_address",
 ]
-
-# The bundled vendors, matching ai-sdk-catalog's `Vendor` enum one-to-one so a
-# shared config validates identically on both sides. Which of these a given
-# adapter can actually drive is the adapter's business — an unsupported vendor
-# fails at use time, not at validation time.
-VendorName = Literal[
-    "anthropic",
-    "openai",
-    "openai-compatible",
-    "mistral",
-    "cohere",
-    "groq",
-    "xai",
-    "deepseek",
-    "perplexity",
-    "google",
-]
-
-# Placeholder in a string header value, replaced with the resolved API key.
-API_KEY_PLACEHOLDER = "{apiKey}"
 
 # camelCase aliases must round-trip both ways (read camelCase from JSON, or build
 # from snake_case in code), so every model uses this config.
 _MODEL_CONFIG = ConfigDict(populate_by_name=True, extra="forbid")
 
-_NonEmptyStr = Annotated[str, StringConstraints(min_length=1)]
+_Text = Annotated[str, StringConstraints(min_length=1)]
+
+# What the catalog itself hands to a vendor's SDK. `options` cannot restate it.
+_OWN_SETTINGS = ("baseURL", "apiKey", "headers", "fetch")
 
 
-class EnvVarRef(BaseModel):
-    """A reference to an environment variable, read lazily at first use."""
+def merge(base: Any, over: Any) -> Any:
+    """Put one piece of config on top of another.
 
-    model_config = _MODEL_CONFIG
-
-    env_var_name: _NonEmptyStr = Field(alias="envVarName")
-
-
-# An API key: a literal string, or {"envVarName": "..."} to read it from that
-# environment variable at first use. Prefer the env-var form for real keys.
-ApiKey = _NonEmptyStr | EnvVarRef
-
-# One header value: a string sent as-is (the "{apiKey}" placeholder inside it is
-# replaced with the provider's resolved API key), or an EnvVarRef read at first
-# use and sent verbatim.
-HeaderValue = _NonEmptyStr | EnvVarRef
-
-# Extra request headers, by header name. Merged into every request on top of the
-# vendor SDK's own headers — a header named here overrides the SDK's.
-RequestHeaders = dict[_NonEmptyStr, HeaderValue]
-
-# Query parameters appended to every request URL (for a gateway, after the path
-# rewriting). Values are plain text — don't put secrets in URLs.
-QueryParams = dict[_NonEmptyStr, str]
+    Tables are merged key by key, and anything else is replaced by the later
+    value. A later ``None`` says nothing, so it replaces nothing. This is the
+    one rule for layering: files, a route over its provider, a model's
+    settings over its provider's.
+    """
+    if over is None:
+        return base
+    if not isinstance(over, Mapping):
+        return over
+    merged: dict[str, Any] = dict(base) if isinstance(base, Mapping) else {}
+    for key, value in over.items():
+        merged[key] = merge(merged.get(key), value)
+    return merged
 
 
-def headers_need_api_key(headers: RequestHeaders) -> bool:
-    """Return True when any inline header value references ``{apiKey}``."""
-    return any(
-        isinstance(value, str) and API_KEY_PLACEHOLDER in value
-        for value in headers.values()
-    )
+def merge_configs(*configs: Mapping[str, Any]) -> dict[str, Any]:
+    """Put configs on top of each other, the later ones winning (see :func:`merge`).
+
+    The result is plain data, not validated yet: hand it to
+    :class:`~llm_catalog.core.Catalog`.
+    """
+    merged: dict[str, Any] = {}
+    for config in configs:
+        merged = merge(merged, config)
+    return merged
+
+
+def split_address(address: str) -> tuple[str, str]:
+    """Take an address apart: ``"provider:model"`` is split at its first ``:``.
+
+    A model id may hold more (``"ollama:gemma4:e4b"``).
+    """
+    provider, _, model = address.partition(":")
+    return provider, model
 
 
 class ModelSettings(BaseModel):
-    """Default AI SDK call settings, mirroring ai-sdk-catalog's ``ModelSettings``.
+    """Default call settings, in the AI SDK's names.
 
     They are defaults the adapters bake into the model they build, so anything
-    set here can also be overridden per call. Every field is optional; unknown
-    keys are rejected (strict, like the TypeScript side).
+    set here can still be overridden per call. Every field is optional.
     """
 
     model_config = _MODEL_CONFIG
@@ -152,7 +125,7 @@ class ModelSettings(BaseModel):
     frequency_penalty: float | None = Field(default=None, alias="frequencyPenalty")
     stop_sequences: list[str] | None = Field(default=None, alias="stopSequences")
     seed: int | None = None
-    # Provider-specific options, passed through untouched
+    # Options of one vendor's SDK in the TypeScript AI SDK, by vendor
     # (e.g. { "openai": { "reasoningEffort": "low" } }). Values must be JSON.
     provider_options: dict[str, dict[str, JsonValue]] | None = Field(
         default=None, alias="providerOptions"
@@ -165,27 +138,19 @@ class ModelSettings(BaseModel):
 
 # A sane price: nonnegative, and bounded above the most expensive model ever
 # listed on models.dev (a lone $600/1M legacy outlier), so a unit mix-up
-# (per 1K, per-token, cents) fails validation instead of silently inflating
-# every estimate. Mirrors ai-sdk-catalog's `Price` bound exactly.
+# (per 1K, per token, cents) fails validation instead of silently inflating
+# every estimate.
 _Price = Annotated[float, Field(ge=0, le=1000)]
 
 
 class ModelCost(BaseModel):
-    """A model's price sheet, mirroring ai-sdk-catalog's ``ModelCost``.
+    """What one model run costs, in the billing buckets of models.dev.
 
-    Prices are in the billing buckets of models.dev (https://models.dev, the
-    community model database): **USD per 1 million tokens**, one price per
-    bucket, spelled in this config's own camelCase (models.dev writes
-    ``cache_read``/``cache_write``). ``input`` prices the *non-cached* input —
-    cache reads and writes are their own buckets — so with token counts kept
-    in the same four buckets, a run's cost is the plain dot product:
-    sum of ``tokens[bucket] * cost[bucket] / 1e6``. Every field is optional;
-    an absent bucket has no price. A model that omits ``cost`` entirely gets
-    the embedded models.dev sheet for its vendor and id when one exists (see
-    :class:`ModelEntry`); a ``cost`` still absent after that reads as
-    "unknown or free" — local models simply have no sheet. This is
-    declarative metadata: nothing here computes with it, it is read back from
-    the resolved model for the app's own cost accounting.
+    **USD per 1 million tokens**, one price per bucket. ``input`` prices the
+    non-cached input; cache reads and writes are their own buckets, so with
+    token counts kept in the same four buckets a run's cost is the sum of
+    ``tokens[bucket] * cost[bucket] / 1e6``. The catalog never computes with
+    it: it is read back through :meth:`~llm_catalog.core.Catalog.describe`.
     """
 
     model_config = _MODEL_CONFIG
@@ -201,16 +166,11 @@ class ModelCost(BaseModel):
 
 
 class ModelCapabilities(BaseModel):
-    """Python-side capability hints, namespaced under ``capabilities:``.
+    """How the adapters drive a model: the one key this side adds to the format.
 
-    This is the one llm-catalog extension over the ai-sdk-catalog schema. It
-    tells the adapters how to drive a model (structured-output mode, grounding
-    tools) without hardcoding anything gateway-specific.
-
-    ai-sdk-catalog 0.7+ validates strictly and **rejects** unknown keys, so a
-    config that sets ``capabilities`` no longer validates on the TypeScript
-    side. Keep it out of a shared file (the defaults below then apply) and use
-    it only in Python-only configs.
+    ``ai-sdk-catalog`` refuses unknown keys, so a config that sets
+    ``capabilities`` no longer validates there. Keep it out of a shared file
+    (the defaults below then apply) and use it in Python-only configs.
     """
 
     model_config = _MODEL_CONFIG
@@ -222,368 +182,381 @@ class ModelCapabilities(BaseModel):
     grounding: list[str] = Field(default_factory=list)
 
 
+class Route(BaseModel):
+    """Where one vendor's API is, and how it is reached.
+
+    In ``baseURL``, ``apiKey``, ``headers``, ``query`` and ``options``,
+    ``{env:NAME}`` stands for a value looked up by name when a model is
+    resolved.
+    """
+
+    model_config = _MODEL_CONFIG
+
+    # Which vendor speaks to this place. Left out, it is the name of the table
+    # these fields are in: the provider `openai` uses "openai".
+    vendor: _Text | None = None
+    # Left out, the vendor's own endpoint.
+    base_url: _Text | None = Field(default=None, alias="baseURL")
+    # Left out with a `baseURL`, the vendor gets an empty key; without one, the
+    # vendor's SDK uses its own default (such as the OPENAI_API_KEY variable).
+    api_key: _Text | None = Field(default=None, alias="apiKey")
+    # Extra request headers. A header named here wins over the SDK's own.
+    headers: dict[_Text, _Text] | None = None
+    # The gateway's layout. All three need a `baseURL`; `methods` also needs
+    # "{method}" in `path`.
+    path: _Text | None = None
+    methods: dict[_Text, _Text] | None = None
+    query: dict[_Text, str] | None = None
+    # Which of the vendor's APIs serves language models ("chat").
+    api: _Text | None = None
+    # Settings of the vendor's provider in the TypeScript AI SDK, passed on
+    # there as they are. Read here, and handed to the adapters as data.
+    options: dict[str, JsonValue] | None = None
+
+    @field_validator("options")
+    @classmethod
+    def _options_restate_nothing(
+        cls, options: dict[str, JsonValue] | None
+    ) -> dict[str, JsonValue] | None:
+        restated = [key for key in options or {} if key in _OWN_SETTINGS]
+        if restated:
+            names = ", ".join(f'"{key}"' for key in restated)
+            raise ValueError(f"{names} cannot be an option: it is a field of its own.")
+        return options
+
+
 class ModelEntry(BaseModel):
-    """One model a provider serves.
+    """What the config says about one model.
 
-    ``api`` picks the call surface for vendors that have more than one
-    (``responses`` | ``chat`` | ``completion``); omit it for the vendor's
-    default (Responses for OpenAI, Chat Completions for an OpenAI-compatible
-    server). ``backend``/``slug`` apply to gateway providers only (the
-    ``gateway.backends`` key that serves the model, and the path segment when
-    it differs from ``id``). ``cost`` is the model's price sheet (see
-    :class:`ModelCost`) — declarative metadata, read back from the resolved
-    model for the app's own cost accounting. Omitted, it is filled from an
-    embedded models.dev snapshot when the model's vendor and id are known
-    there; an explicit ``cost`` always wins. The schema keeps every field
-    optional; :class:`CatalogConfig`'s validator enforces that the right ones
-    are present for the provider's kind.
+    Listing a model is only needed to say something about it.
     """
 
     model_config = _MODEL_CONFIG
 
-    id: _NonEmptyStr
-    api: Literal["responses", "chat", "completion"] | None = None
-    backend: _NonEmptyStr | None = None  # gateway providers only (backends key)
-    slug: _NonEmptyStr | None = None  # gateway providers only (path override)
+    # Which of the provider's routes serves it. Needed when there are several.
+    route: _Text | None = None
+    # The id the vendor's SDK is given, when the model goes by another name here.
+    as_: _Text | None = Field(default=None, alias="as")
+    # The name in the gateway's URL, when that differs. Needs a `path`.
+    slug: _Text | None = None
+    api: _Text | None = None
+    # Merged over the provider's `settings`.
     settings: ModelSettings | None = None
-    cost: ModelCost | None = None  # USD per 1M tokens, models.dev vocabulary
-    # Python-only extension; see ModelCapabilities.
-    capabilities: ModelCapabilities = Field(default_factory=ModelCapabilities)
+    cost: ModelCost | None = None
+    # Python-only; see ModelCapabilities.
+    capabilities: ModelCapabilities | None = None
 
 
-class _OpenAICompatibleOptions(BaseModel):
-    """Options of the ``openai-compatible`` vendor, shared by both block kinds.
+class Provider(Route):
+    """A provider: one place models are reached at.
 
-    A direct vendor block and a gateway backend accept the same three; on any
-    other vendor they fail validation (they would be silently ignored
-    otherwise).
+    Its own fields describe that place. When several vendors' APIs live behind
+    it (a gateway), each gets an entry under ``routes``, which takes over the
+    provider's fields and overrides the ones it states.
     """
+
+    # Default call settings of every model of this provider.
+    settings: ModelSettings | None = None
+    routes: dict[_Text, Route] | None = None
+    models: dict[_Text, ModelEntry] | None = None
+
+
+# A model's address: "provider:model", split at the first ":" (a model id may
+# contain more).
+_ModelKey = Annotated[str, StringConstraints(pattern=r"^[^:]+:.")]
+_ADDRESS = re.compile(r"^[^:]+:.")
+
+
+def is_address(text: str) -> bool:
+    """Whether a text has the form of an address, ``"provider:model"``."""
+    return _ADDRESS.match(text) is not None
+
+
+class RoleTable(BaseModel):
+    """A role spelled out: its model, and the default call settings of that use."""
 
     model_config = _MODEL_CONFIG
 
-    name: _NonEmptyStr | None = None  # metadata namespace
-    # The server supports JSON-schema structured outputs.
-    supports_structured_outputs: bool | None = Field(
-        default=None, alias="supportsStructuredOutputs"
+    model: _ModelKey
+    # They go on top of the provider's and the model's.
+    settings: ModelSettings | None = None
+
+
+# A role: the model one use of the app gets. It is the model's address, or a
+# table that names the model and holds settings of its own.
+Role = _ModelKey | RoleTable
+
+
+def spelled_out(role: Role) -> RoleTable:
+    """Return a role as a table, whichever way it was written."""
+    return RoleTable(model=role) if isinstance(role, str) else role
+
+
+def layout_problem(path: str | None, methods: Mapping[str, str] | None) -> str | None:
+    """Say what is wrong with a gateway's layout, or ``None`` when it is fine."""
+    path = path or ""
+    stray = re.search(r"\{(?!(?:model|method)\})[^{}]*\}", path)
+    if stray is not None:
+        return (
+            f'Unknown placeholder "{stray.group(0)}" in path "{path}": only '
+            '"{model}" and "{method}" are filled in.'
+        )
+    if methods is not None and "{method}" not in path:
+        return f'"methods" renames the "{{method}}" of the path, but "{path}" has none.'
+    return None
+
+
+@dataclass(frozen=True)
+class Place:
+    """One place a config reaches a vendor at.
+
+    A provider, or each route of a provider that has routes.
+    """
+
+    # Where it is written: ("providers", "acme"), or
+    # ("providers", "acme", "routes", "openai").
+    path: tuple[str, ...]
+    provider: str
+    # The route's name. None when the provider itself is the place.
+    route: str | None
+    # The vendor that speaks to it: what it states, else the route's name,
+    # else the provider's.
+    vendor: str
+    # Its fields, with the provider's own filled in under a route's.
+    fields: Route
+
+
+def _own_fields(provider: Provider) -> dict[str, Any]:
+    """Return the fields of a provider that describe one place, in file form."""
+    return provider.model_dump(
+        by_alias=True, exclude_none=True, exclude={"settings", "routes", "models"}
     )
-    # Ask for usage in streaming responses
-    # (`stream_options: { include_usage: true }`).
-    include_usage: bool | None = Field(default=None, alias="includeUsage")
-
-    def compatible_options_set(self) -> list[str]:
-        """Return the file names of the openai-compatible-only options set."""
-        return [
-            field.alias or name
-            for name, field in _OpenAICompatibleOptions.model_fields.items()
-            if getattr(self, name) is not None
-        ]
 
 
-class VendorBlock(_OpenAICompatibleOptions):
-    """A direct provider's vendor: which bundled vendor backs it, plus overrides.
+def _routes_of(provider: Provider) -> dict[str, Route]:
+    """Return each route of a provider as a whole place."""
+    own = _own_fields(provider)
+    return {
+        name: Route.model_validate(
+            merge(own, stated.model_dump(by_alias=True, exclude_none=True))
+        )
+        for name, stated in (provider.routes or {}).items()
+    }
 
-    Everything is optional — ``id`` defaults to the provider's own id, and with
-    no overrides the vendor SDK's defaults apply (its endpoint, its key env
-    var). The string shorthand ``"vendor": "x"`` means ``{"id": "x"}``.
 
-    ``name``, ``supportsStructuredOutputs`` and ``includeUsage`` (inherited)
-    are options of the ``openai-compatible`` vendor only.
+def places_of(config: "CatalogConfig") -> list[Place]:
+    """Return the places a config describes, in the order it writes them."""
+    places: list[Place] = []
+    for provider_id, provider in config.providers.items():
+        routes = _routes_of(provider)
+        if not routes:
+            fields = Route.model_validate(_own_fields(provider))
+            places.append(
+                Place(
+                    path=("providers", provider_id),
+                    provider=provider_id,
+                    route=None,
+                    vendor=fields.vendor or provider_id,
+                    fields=fields,
+                )
+            )
+        places.extend(
+            Place(
+                path=("providers", provider_id, "routes", name),
+                provider=provider_id,
+                route=name,
+                vendor=fields.vendor or name,
+                fields=fields,
+            )
+            for name, fields in routes.items()
+        )
+    return places
+
+
+@dataclass(frozen=True)
+class Served:
+    """What an address leads to: the provider, and the route that serves the model."""
+
+    provider_id: str
+    model_id: str
+    provider: Provider
+    # The route's name under `routes`; None when the provider itself is the route.
+    route: str | None
+    fields: Route
+    # What the config says about the model, when it lists it.
+    model: ModelEntry | None
+
+
+def _route_of(
+    provider_id: str, provider: Provider, model_id: str
+) -> tuple[str | None, Route, ModelEntry | None] | str:
+    """Find the route that serves a model of a provider.
+
+    When the config does not say (an unknown route, or several routes and no
+    ``route`` on the model), the result is the reason instead, as a sentence.
     """
+    routes = _routes_of(provider)
+    model = (provider.models or {}).get(model_id)
+    names = list(routes)
+    name = (model.route if model is not None else None) or (
+        names[0] if len(names) == 1 else None
+    )
+    if name is None:
+        if len(names) > 1:
+            return (
+                f'Provider "{provider_id}": several routes could serve '
+                f'"{model_id}": list it under "models" with its "route" '
+                f"({', '.join(names)})."
+            )
+        return None, Route.model_validate(_own_fields(provider)), model
+    place = routes.get(name)
+    if place is None:
+        return (
+            f'Provider "{provider_id}": "{model_id}" names the route "{name}", '
+            'which is not under "routes".'
+        )
+    return name, place, model
 
-    id: VendorName | None = None  # defaults to the provider id
-    base_url: _NonEmptyStr | None = Field(default=None, alias="baseURL")
-    api_key: ApiKey | None = Field(default=None, alias="apiKey")
-    # Extra headers sent with every request (merged over the vendor SDK's own,
-    # same-name wins). An inline value may embed the key via "{apiKey}".
-    headers: RequestHeaders | None = None
-    # Query params appended to every request URL, e.g. { "api-version": "..." }.
-    query: QueryParams | None = None
 
+def follow(providers: Mapping[str, Provider], key: str) -> Served | str:
+    """Follow an address to the provider and the route that serves the model.
 
-class GatewayBackend(_OpenAICompatibleOptions):
-    """One upstream backend on the gateway.
-
-    Backends live in a map under a key of your choice, so the same vendor can
-    appear more than once (e.g. two regions); each model picks its backend by
-    that key via ``backend``.
-
-    ``path_template`` is the path (relative to the gateway ``base_url``) the
-    gateway expects, with ``{slug}`` (the model) and — for a ``google``
-    backend, whose model lives in the URL — ``{action}`` (the operation)
-    placeholders. ``action_map`` (google only) renames an operation to the
-    gateway's name (e.g. ``streamGenerateContent`` ->
-    ``customStreamGenerateContent``); operations not listed pass through
-    unchanged. ``name``, ``supportsStructuredOutputs`` and ``includeUsage``
-    (inherited) are openai-compatible only, with the same meaning as in a
-    direct vendor block. ``headers``/``query`` apply to this backend only,
-    merged over the gateway-level ones (backend wins per name).
+    When it leads nowhere, the result is the reason instead, as a sentence.
     """
+    provider_id, model_id = split_address(key)
+    provider = providers.get(provider_id)
+    if provider is None:
+        return f'No provider "{provider_id}" for "{key}".'
+    found = _route_of(provider_id, provider, model_id)
+    if isinstance(found, str):
+        return found
+    name, fields, model = found
+    return Served(
+        provider_id=provider_id,
+        model_id=model_id,
+        provider=provider,
+        route=name,
+        fields=fields,
+        model=model,
+    )
 
-    vendor: VendorName
-    path_template: _NonEmptyStr = Field(alias="pathTemplate")
-    action_map: dict[str, str] | None = Field(default=None, alias="actionMap")
-    headers: RequestHeaders | None = None
-    query: QueryParams | None = None
+
+def listed_models(config: "CatalogConfig") -> list[str]:
+    """Return the addresses of the models a config lists under ``models``."""
+    return [
+        f"{provider_id}:{model_id}"
+        for provider_id, provider in config.providers.items()
+        for model_id in provider.models or {}
+    ]
 
 
-class Gateway(BaseModel):
-    """Where the gateway lives, its key, its transport extras, and its topology.
+def named_models(config: "CatalogConfig") -> list[str]:
+    """Return the addresses of the models a config names.
 
-    ``api_key`` is a literal string or ``{"envVarName": "..."}``; when omitted,
-    the ``AI_GATEWAY_API_KEY`` environment variable is read instead (matching
-    ai-sdk-catalog). ``headers``/``query`` apply to every request to the
-    gateway (all backends); an inline header value may embed the gateway key
-    via ``{apiKey}``.
+    The ones listed under ``models``, then the ones only a role points at.
     """
-
-    model_config = _MODEL_CONFIG
-
-    base_url: _NonEmptyStr = Field(alias="baseURL")
-    api_key: ApiKey | None = Field(default=None, alias="apiKey")
-    headers: RequestHeaders | None = None
-    query: QueryParams | None = None
-    backends: dict[_NonEmptyStr, GatewayBackend]
-
-
-# Environment variable read when a gateway configures no apiKey.
-GATEWAY_DEFAULT_API_KEY_ENV = "AI_GATEWAY_API_KEY"
-
-
-class Provider(BaseModel):
-    """A provider and the models it serves.
-
-    Exactly one kind:
-
-    * **direct** — no ``gateway`` block. Its vendor is ``vendor`` (string
-      shorthand or a :class:`VendorBlock`), defaulting to ``id``.
-    * **gateway** — a ``gateway`` block routes it through your own gateway
-      (its models then require a ``backend``). ``vendor`` must not be set.
-
-    ``settings`` are provider-level call defaults; each model's own
-    ``settings`` are merged on top (model wins).
-    """
-
-    model_config = _MODEL_CONFIG
-
-    id: _NonEmptyStr  # becomes the key prefix => "openai:gpt-6-astra"
-    vendor: VendorName | VendorBlock | None = None  # direct providers only
-    gateway: Gateway | None = None  # gateway providers only
-    settings: ModelSettings | None = None
-    models: list[ModelEntry] = Field(min_length=1)
-
-
-class RoleTarget(BaseModel):
-    """A role's target, spelled out as an object."""
-
-    model_config = _MODEL_CONFIG
-
-    provider: _NonEmptyStr
-    model: _NonEmptyStr
-
-
-# A role points at exactly one provider+model pair: either the shorthand string
-# "provider:model" (split at the first ":", so model ids may contain colons),
-# or a RoleTarget object. Both forms are equivalent.
-RoleRef = Annotated[str, StringConstraints(pattern=r"^[^:]+:.")] | RoleTarget
-
-
-def parse_role_ref(ref: RoleRef) -> RoleTarget:
-    """Normalize a role reference to its ``RoleTarget`` form.
-
-    The string shorthand splits at the **first** ``:``, so model ids may
-    contain colons (``"ollama:qwen3.8:27b"`` -> provider ``ollama``, model
-    ``qwen3.8:27b``).
-    """
-    if isinstance(ref, str):
-        provider, _, model = ref.partition(":")
-        return RoleTarget(provider=provider, model=model)
-    return ref
-
-
-def vendor_block_of(provider: Provider) -> VendorBlock | None:
-    """Return a direct provider's vendor block, normalizing the string shorthand.
-
-    ``None`` when the provider sets no ``vendor`` at all (its vendor then
-    defaults to the provider id, with no overrides).
-    """
-    if isinstance(provider.vendor, str):
-        return VendorBlock(id=provider.vendor)
-    return provider.vendor
+    pointed_at = [spelled_out(role).model for role in (config.roles or {}).values()]
+    return list(dict.fromkeys([*listed_models(config), *pointed_at]))
 
 
 class CatalogConfig(BaseModel):
-    """The whole catalog: providers plus the roles an app references.
+    """A config: which providers there are, and which model each role uses.
 
-    Structural validation lives in the field schemas; whole-config invariants
-    (uniqueness, provider-kind coherence, gateway/backend coherence,
-    referential integrity) live in the ``model_validator`` below, where the
-    full object is available. Every issue is collected before raising, so one
-    round trip surfaces them all.
+    The shape is checked by the fields; what reaches from one part to another
+    (a role to its provider, a model to its route) by the validator below.
+    Every complaint is collected before raising, each with where it is.
     """
 
     model_config = _MODEL_CONFIG
 
-    # Editor affordance: configs may point at schema.json. Accepted and ignored.
+    # A pointer to the JSON Schema, for editors. Ignored here.
     schema_: str | None = Field(default=None, alias="$schema")
-    providers: list[Provider] = Field(min_length=1)
-    roles: dict[str, RoleRef] = Field(default_factory=dict)
+    providers: dict[_Text, Provider]
+    # The names the app asks for, each pointing at a model.
+    roles: dict[_Text, Role] | None = None
 
     @model_validator(mode="after")
-    def _check_invariants(self) -> "CatalogConfig":
+    def _check_references(self) -> "CatalogConfig":
         issues: list[str] = []
-        provider_ids: set[str] = set()
-        # provider id -> set of model ids
-        index: dict[str, set[str]] = {}
 
-        for provider in self.providers:
-            if provider.id in provider_ids:
-                issues.append(f'Duplicate provider id "{provider.id}".')
-            provider_ids.add(provider.id)
+        def report(path: tuple[str, ...], message: str) -> None:
+            issues.append(f"{'.'.join(path)}: {message}")
 
-            if ":" in provider.id:
-                # ":" would make the "provider:model" role shorthand ambiguous.
-                issues.append(f'Provider id "{provider.id}" must not contain ":".')
+        def named(path: tuple[str, ...], name: str) -> None:
+            # ":" separates provider and model in an address, so no name holds one.
+            if ":" in name:
+                report((*path, name), 'A name must not contain ":".')
 
-            issues.extend(_provider_kind_issues(provider))
-            if provider.gateway is not None:
-                issues.extend(_gateway_issues(provider.id, provider.gateway))
+        def placed(path: tuple[str, ...], fields: Route) -> None:
+            stated = [
+                key
+                for key, value in (
+                    ("path", fields.path),
+                    ("methods", fields.methods),
+                    ("query", fields.query),
+                )
+                if value is not None
+            ]
+            if fields.base_url is None and stated:
+                names = ", ".join(f'"{key}"' for key in stated)
+                report(path, f'{names} describe a gateway, so a "baseURL" is needed.')
+                return
+            problem = layout_problem(fields.path, fields.methods)
+            if problem is not None:
+                report(path, problem)
 
-            model_ids: set[str] = set()
-            for model in provider.models:
-                if model.id in model_ids:
-                    issues.append(
-                        f'Duplicate model id "{model.id}" in provider "{provider.id}".'
+        for provider_id, provider in self.providers.items():
+            named(("providers",), provider_id)
+            for name in provider.routes or {}:
+                named(("providers", provider_id, "routes"), name)
+            for model_id in provider.models or {}:
+                found = _route_of(provider_id, provider, model_id)
+                at = ("providers", provider_id, "models", model_id)
+                if isinstance(found, str):
+                    report(at, found)
+                elif (
+                    found[2] is not None
+                    and found[2].slug is not None
+                    and found[1].path is None
+                ):
+                    report(
+                        at,
+                        '"slug" is the model\'s name in a "path", but its route '
+                        "has none.",
                     )
-                model_ids.add(model.id)
-                issues.extend(_model_kind_issues(provider, model))
-            index[provider.id] = model_ids
+        for place in places_of(self):
+            placed(place.path, place.fields)
 
-        for role, ref in self.roles.items():
-            target = parse_role_ref(ref)
-            if target.provider not in index:
-                issues.append(
-                    f'Role "{role}" references unknown provider "{target.provider}".'
-                )
-            elif target.model not in index[target.provider]:
-                issues.append(
-                    f'Role "{role}" references unknown model '
-                    f'"{target.provider}:{target.model}".'
-                )
+        # A mistake is reported once, where it is written: a role answers for
+        # an address that leads nowhere, and a model the config lists answers
+        # for itself above.
+        listed = set(listed_models(self))
+        for name, role in (self.roles or {}).items():
+            named(("roles",), name)
+            key = spelled_out(role).model
+            if key not in listed:
+                found_role = follow(self.providers, key)
+                if isinstance(found_role, str):
+                    at_role = (
+                        ("roles", name)
+                        if isinstance(role, str)
+                        else (
+                            "roles",
+                            name,
+                            "model",
+                        )
+                    )
+                    report(at_role, found_role)
 
         if issues:
             raise ValueError("\n".join(issues))
         return self
 
 
-def _provider_kind_issues(provider: Provider) -> list[str]:
-    """Per-kind coherence of a provider's own fields (direct vs gateway)."""
-    if provider.gateway is not None:
-        if provider.vendor is not None:
-            return [
-                (
-                    f'Provider "{provider.id}" sets both "vendor" and "gateway"; '
-                    "a provider is either direct or gateway-routed."
-                )
-            ]
-        return []
-
-    issues: list[str] = []
-    block = vendor_block_of(provider)
-    vendor_id = (block.id if block is not None else None) or provider.id
-    if vendor_id == "openai-compatible" and (block is None or block.base_url is None):
-        # The OpenAI-compatible vendor has no canonical endpoint.
-        issues.append(
-            f'Provider "{provider.id}" uses the "openai-compatible" vendor and '
-            'must set a "baseURL" in its "vendor" block.'
-        )
-    if block is not None and vendor_id != "openai-compatible":
-        # These map to options of the OpenAI-compatible vendor; any other
-        # vendor would silently ignore them, so reject them instead.
-        issues.extend(
-            f'Provider "{provider.id}" sets "vendor.{field}", which applies '
-            'only to the "openai-compatible" vendor.'
-            for field in block.compatible_options_set()
-        )
-    if (
-        block is not None
-        and block.headers is not None
-        and headers_need_api_key(block.headers)
-        and block.api_key is None
-    ):
-        # A vendor's own default key (e.g. OPENAI_API_KEY) is read inside the
-        # SDK and never surfaces here, so there is nothing to substitute.
-        issues.append(
-            f'Provider "{provider.id}" uses "{API_KEY_PLACEHOLDER}" in '
-            '"vendor.headers" but its "vendor" block sets no "apiKey".'
-        )
-    return issues
-
-
-def _gateway_issues(provider_id: str, gateway: Gateway) -> list[str]:
-    """Coherence of each gateway backend's fields."""
-    issues: list[str] = []
-    for backend_key, backend in gateway.backends.items():
-        path = f"{provider_id}.gateway.backends.{backend_key}"
-        if "{slug}" not in backend.path_template:
-            issues.append(
-                f'"{path}.pathTemplate" must contain the "{{slug}}" placeholder.'
-            )
-        if backend.vendor == "google":
-            if "{action}" not in backend.path_template:
-                issues.append(
-                    f'"{path}.pathTemplate" must contain the "{{action}}" placeholder.'
-                )
-        elif backend.action_map is not None:
-            issues.append(
-                f'"{path}" sets "actionMap", which only applies to a "google" backend.'
-            )
-        if backend.vendor != "openai-compatible":
-            issues.extend(
-                f'"{path}" sets "{field}", which only applies to an '
-                '"openai-compatible" backend.'
-                for field in backend.compatible_options_set()
-            )
-    return issues
-
-
-def _model_kind_issues(provider: Provider, model: ModelEntry) -> list[str]:
-    """Per-kind coherence of one model's fields."""
-    if provider.gateway is not None:
-        if model.backend is None:
-            return [
-                (
-                    f'Model "{model.id}" in gateway provider "{provider.id}" must '
-                    'set a "backend".'
-                )
-            ]
-        if model.backend not in provider.gateway.backends:
-            return [
-                (
-                    f'Model "{model.id}" uses backend "{model.backend}", but '
-                    f'"{provider.id}.gateway.backends.{model.backend}" is not '
-                    "configured."
-                )
-            ]
-        return []
-
-    issues: list[str] = []
-    if model.backend is not None:
-        issues.append(
-            f'Model "{model.id}" sets "backend", but provider "{provider.id}" '
-            'has no "gateway" block.'
-        )
-    if model.slug is not None:
-        issues.append(
-            f'Model "{model.id}" sets "slug", but provider "{provider.id}" '
-            'has no "gateway" block.'
-        )
-    return issues
-
-
 def config_json_schema() -> dict[str, Any]:
     """Return the config's JSON Schema in its camelCase (file) form.
 
-    This is what ships as ``schema.json`` in this package — point a config's
+    This is what ships as ``schema.json`` in this package: point a config's
     ``"$schema"`` at that file for editor validation and autocompletion.
     Regenerate the shipped copy with ``scripts/generate_schema.py`` after
     changing the models here; a test fails if it drifts.
@@ -594,10 +567,15 @@ def config_json_schema() -> dict[str, Any]:
 
 
 def format_validation_error(exc: ValidationError) -> str:
-    """Render a Pydantic error as a readable issue list (one line per issue)."""
-    lines = [f"Invalid catalog config ({exc.error_count()} issue(s)):"]
+    """Render a Pydantic error as a readable list, one complaint a line."""
+    lines: list[str] = []
     for err in exc.errors():
         loc = ".".join(str(part) for part in err["loc"])
-        msg = err["msg"]
-        lines.append(f"  {loc}: {msg}" if loc else f"  {msg}")
-    return "\n".join(lines)
+        msg = err["msg"].removeprefix("Value error, ")
+        if loc:
+            lines.append(f"  {loc}: {msg}")
+        else:
+            # The cross-reference check reports its complaints as lines of
+            # their own, each with where it is.
+            lines.extend(f"  {line}" for line in msg.splitlines())
+    return "\n".join([f"Invalid catalog config ({len(lines)} issue(s)):", *lines])

@@ -12,14 +12,16 @@ class LLMCatalogError(Exception):
 
 
 class ConfigError(LLMCatalogError):
-    """The catalog config is structurally invalid or internally inconsistent.
+    """The config is not one: its shape is wrong, or a reference leads nowhere.
 
-    Raised by :class:`llm_catalog.core.Catalog` for schema violations (wrapping
-    Pydantic's ``ValidationError`` as a readable issue list) and for the
-    cross-field checks (unknown role target, backend not configured, misplaced
-    ``actionMap``, ...).
+    Raised by :class:`llm_catalog.core.Catalog` with every complaint and where
+    it is in the config.
     """
 
 
 class ResolutionError(LLMCatalogError):
-    """A role or ``provider:model`` key could not be resolved against the config."""
+    """A role or an address could not be followed to a model that can be called.
+
+    There is no such role or provider, the config does not say which route
+    serves the model, or a value named as ``{env:NAME}`` is not there.
+    """

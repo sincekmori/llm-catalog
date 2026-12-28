@@ -4,8 +4,10 @@
 
 from typing import Any
 
+import litellm
 import pytest
 
+import llm_catalog.litellm as adapter
 from llm_catalog.core import Catalog
 
 BASE = "https://gateway.example.invalid/base"
@@ -14,71 +16,78 @@ BASE = "https://gateway.example.invalid/base"
 @pytest.fixture(autouse=True)
 def _env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("EXAMPLEGW_API_KEY", "test-key")
-    # direct providers fall back to the vendor SDK's own env vars
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-test-key")
+    # The vendors' own variables: read for a vendor's own endpoint, and never
+    # for an endpoint of its own.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-env-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-env-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-env-key")
+    # LiteLLM fetches a list of Anthropic's beta headers at the first call
+    # otherwise, and uses the one it ships only when that fails.
+    monkeypatch.setenv("LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS", "True")
 
 
 @pytest.fixture
 def config_dict() -> dict[str, Any]:
     return {
-        "providers": [
-            {
-                "id": "examplegw",
-                "gateway": {
-                    "baseURL": BASE,
-                    "apiKey": {"envVarName": "EXAMPLEGW_API_KEY"},
-                    "backends": {
-                        "anthropic": {
-                            "vendor": "anthropic",
-                            "pathTemplate": "anthropic/{slug}",
-                        },
-                        "openai": {
-                            "vendor": "openai",
-                            "pathTemplate": "gpt/{slug}",
-                        },
-                        "google": {
-                            "vendor": "google",
-                            "pathTemplate": "gemini/{slug}:{action}",
+        "providers": {
+            "examplegw": {
+                "baseURL": BASE,
+                "apiKey": "{env:EXAMPLEGW_API_KEY}",
+                "headers": {"x-team": "a"},
+                "query": {"api-version": "2026-01-01"},
+                "routes": {
+                    "anthropic": {"path": "anthropic/{model}"},
+                    "openai": {"path": "gpt/{model}"},
+                    "google": {
+                        "path": "gemini/{model}:{method}",
+                        "methods": {
+                            "streamGenerateContent": "customStreamGenerateContent"
                         },
                     },
                 },
-                "models": [
-                    {"id": "light-anthropic", "backend": "anthropic"},
-                    {
-                        "id": "light-openai",
-                        "backend": "openai",
+                "models": {
+                    "light-anthropic": {"route": "anthropic"},
+                    "light-openai": {
+                        "route": "openai",
                         "slug": "oai-light",
                         "api": "chat",
+                        "settings": {"temperature": 0.5},
                     },
-                    {"id": "search-google", "backend": "google"},
-                ],
+                    # A model id LiteLLM knows: see the test of streaming.
+                    "resp-openai": {"route": "openai", "as": "gpt-5"},
+                    "own-name": {"route": "openai"},
+                    "search-google": {"route": "google"},
+                },
             },
-            {
-                # direct provider; vendor defaults to the provider id ("claude"
-                # is not a vendor, so spell it out with the string shorthand)
-                "id": "claude-direct",
-                "vendor": "anthropic",
-                "models": [{"id": "claude-sonnet-5-5"}],
+            "claude-direct": {"vendor": "anthropic"},
+            "local": {
+                "vendor": "openai",
+                "baseURL": "http://localhost:11434/v1",
+                "api": "chat",
             },
-        ],
+        },
         "roles": {
-            "fast": {"provider": "examplegw", "model": "light-openai"},
+            "fast": "examplegw:light-openai",
             "reasoning": "examplegw:light-anthropic",
             "chat": "claude-direct:claude-sonnet-5-5",
+            "careful": {
+                "model": "examplegw:light-openai",
+                "settings": {"temperature": 0, "maxOutputTokens": 9},
+            },
         },
     }
 
 
 @pytest.fixture
-def registered(config_dict: dict[str, Any]):
+def registered(config_dict: dict[str, Any], monkeypatch: pytest.MonkeyPatch):
     """Wire the module-level handler to a test catalog and register it.
 
-    Exercises the real in-process path: set config -> register() ->
+    Exercises the real in-process path: a config, then register(), then
     litellm.completion("examplegw/...").
     """
-    import llm_catalog.litellm as mod
-
-    mod.handler.set_catalog(Catalog(config_dict))
-    mod._registered.clear()
-    mod.register()
-    return mod
+    monkeypatch.setattr(litellm, "custom_provider_map", [])
+    monkeypatch.setattr(adapter, "_registered", set())
+    monkeypatch.setattr(adapter, "handler", adapter.ChatCatalogLLM())
+    adapter.handler.set_catalog(Catalog(config_dict))
+    adapter.register()
+    return adapter

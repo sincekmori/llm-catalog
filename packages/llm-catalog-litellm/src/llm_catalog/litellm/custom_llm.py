@@ -1,40 +1,46 @@
 # Copyright 2026 Shinsuke Mori
 # SPDX-License-Identifier: Apache-2.0
-"""A LiteLLM ``CustomLLM`` that drives a catalog config through the gateway.
+"""A LiteLLM ``CustomLLM`` that calls the models of a catalog config.
 
-One implementation serves both deployment shapes:
+One implementation serves both ways LiteLLM is run:
 
-* **in-process** — call :func:`llm_catalog.litellm.register` once to wire the
-  module-level :data:`handler` into LiteLLM, then
+* **in-process**: call :func:`llm_catalog.litellm.register` once to wire the
+  module-level :data:`~llm_catalog.litellm.handler` into LiteLLM, then
   ``litellm.completion("examplegw/fast", ...)`` works; and
-* **proxy** — the proxy config references ``llm_catalog.litellm.handler`` from
-  its ``custom_provider_map`` (no ``register`` call needed).
+* **proxy**: the proxy config names ``llm_catalog.litellm.handler`` in its
+  ``custom_provider_map`` (no ``register`` call needed).
 
-Resolution is self-contained: the handler reads the catalog config JSON itself
-(``LLM_CATALOG_CONFIG``, else ``ai-sdk-catalog.json``, else the legacy
-``llm-catalog.json``) and resolves the role/model from it, so the proxy never
-needs gateway details in ``litellm_params`` (sidestepping LiteLLM issue
-#18216).
+The handler reads the config itself and resolves each model from it, so a
+proxy config never needs a gateway's details in ``litellm_params``.
 
-Upstream strategy (route 1 of the spec's §6.2)
-----------------------------------------------
+The model string
+----------------
+LiteLLM splits ``"examplegw/fast"`` at the first ``/`` into the provider it
+looked the handler up by and the rest. The rest is a role when the config has
+a role of that name, and otherwise a model of that provider: so
+``"examplegw/fast"`` is the role ``fast``, and ``"examplegw/light-openai"`` is
+the address ``examplegw:light-openai``.
+
+How a call is passed on
+-----------------------
 The handler reuses LiteLLM's own request building and response conversion: it
-calls ``litellm.(a)completion`` against the matching **built-in** provider
-(``anthropic`` / ``openai`` / ``gemini``; an ``openai-compatible`` vendor goes
-through ``openai``) with a client whose transport is the core
-:class:`~llm_catalog.core.GatewayTransport`. LiteLLM builds the native body
-and parses the native response into OpenAI form; for a gateway model the
-transport rewrites the path to the gateway's layout, and for a direct model it
-only injects the declarative ``headers``/``query``. (If a future LiteLLM
-version stops honouring a custom client, the documented fallback — §6.2 route
-2 — is to convert native responses to ``ModelResponse`` /
-``GenericStreamingChunk`` by hand.)
+calls ``litellm.completion`` or ``litellm.acompletion`` for the vendor's
+**built-in** provider (``anthropic/...``, ``openai/...``, ``gemini/...``) and
+gives it a client whose transport is the core's
+:class:`~llm_catalog.core.GatewayTransport`. LiteLLM builds the vendor's body
+and turns the vendor's response into OpenAI's form; the transport moves each
+request to the place the config describes and sets the config's ``headers``
+and ``query``.
+
+The clients are ``httpx`` ones because LiteLLM is built on ``httpx``: its own
+handlers are, and so are the clients it hands the OpenAI SDK.
 """
 
+import asyncio
 import json
 import os
-import warnings
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
@@ -49,208 +55,306 @@ from litellm.types.utils import GenericStreamingChunk, ModelResponse
 from llm_catalog.core import (
     BodyRewrite,
     Catalog,
+    CatalogConfig,
     GatewayTransport,
     GatewayTransportSync,
     HeaderRewrite,
+    Lookup,
+    ModelInfo,
     ResolvedModel,
 )
 from llm_catalog.core.codegen import to_litellm_settings
-from llm_catalog.core.errors import ConfigError, ResolutionError
+from llm_catalog.core.errors import ConfigError, LLMCatalogError
 
 __all__ = ["CONFIG_ENV_VAR", "ChatCatalogLLM"]
 
-# Environment variable naming the catalog config JSON (in-process & proxy).
+# The environment variable that names the config JSON file.
 CONFIG_ENV_VAR = "LLM_CATALOG_CONFIG"
 
-# Default config location when CONFIG_ENV_VAR is unset. The format is defined
-# by ai-sdk-catalog (TypeScript), so the file is named after the format.
+# Where the config is read from when CONFIG_ENV_VAR is not set. The format is
+# the one of ai-sdk-catalog (TypeScript), so the file is named after it.
 _DEFAULT_CONFIG_PATH = "ai-sdk-catalog.json"
 
-# Pre-0.6 default filename, still honoured as a deprecated fallback.
-_LEGACY_CONFIG_PATH = "llm-catalog.json"
 
-# catalog vendor -> LiteLLM built-in provider prefix used for the inner call.
-_VENDOR_TO_LITELLM: dict[str, str] = {
-    "anthropic": "anthropic",
-    "openai": "openai",
-    "openai-compatible": "openai",
-    "google": "gemini",
+@dataclass(frozen=True)
+class _Api:
+    """One of the APIs LiteLLM speaks, and how this adapter drives it."""
+
+    # The built-in LiteLLM provider the call is passed on to, as the prefix of
+    # its model string.
+    prefix: str
+    # What LiteLLM puts between `api_base` and its paths, where the TypeScript
+    # SDK keeps it in the base URL.
+    sdk_root: str
+    # LiteLLM sends this API through the OpenAI SDK, so the client that
+    # carries the transport is an OpenAI one. Otherwise it is one of LiteLLM's
+    # own HTTP handlers.
+    openai_sdk: bool = False
+    # Whether `litellm.acompletion` uses the client it is given for this API.
+    # Where it does not, the async call runs LiteLLM's sync one in a thread.
+    async_client: bool = True
+
+
+# LiteLLM posts to "{api_base}/v1/messages".
+_MESSAGES = _Api("anthropic/", "/v1")
+# LiteLLM posts to "{api_base}/responses". `litellm.completion` hands the
+# client on to its Responses code; `litellm.acompletion` drops it there and
+# would send the request around the transport.
+_RESPONSES = _Api("openai/responses/", "", async_client=False)
+# The OpenAI SDK posts to "{base_url}/chat/completions".
+_CHAT = _Api("openai/", "", openai_sdk=True)
+# LiteLLM posts to "{api_base}/models/{model}:{method}". Given an `api_base`
+# it adds no "/v1beta": that is only in its URL of Google's own endpoint.
+_GENERATE_CONTENT = _Api("gemini/", "")
+
+# vendor -> `api` (None when left out) -> the API that serves it. The names
+# are the ones ai-sdk-catalog takes, where `api` is a method of the vendor's
+# TypeScript provider: Anthropic's and Google's providers have one API under
+# three names, and OpenAI's default is the Responses API.
+_APIS: dict[str, dict[str | None, _Api]] = {
+    "anthropic": {
+        None: _MESSAGES,
+        "languageModel": _MESSAGES,
+        "messages": _MESSAGES,
+        "chat": _MESSAGES,
+    },
+    "openai": {
+        None: _RESPONSES,
+        "languageModel": _RESPONSES,
+        "responses": _RESPONSES,
+        "chat": _CHAT,
+    },
+    "google": {
+        None: _GENERATE_CONTENT,
+        "languageModel": _GENERATE_CONTENT,
+        "generativeAI": _GENERATE_CONTENT,
+        "chat": _GENERATE_CONTENT,
+    },
 }
 
 
-def _default_config_path() -> Path:
-    """Resolve the config path: env var > ``ai-sdk-catalog.json`` > legacy name."""
-    env = os.environ.get(CONFIG_ENV_VAR)
-    if env:
-        return Path(env)
-    default = Path(_DEFAULT_CONFIG_PATH)
-    legacy = Path(_LEGACY_CONFIG_PATH)
-    if not default.exists() and legacy.exists():
-        warnings.warn(
-            f'Falling back to the legacy "{_LEGACY_CONFIG_PATH}"; the default '
-            f'config filename is now "{_DEFAULT_CONFIG_PATH}" (named after the '
-            f"ai-sdk-catalog format it implements). Rename the file or set "
-            f"{CONFIG_ENV_VAR}.",
-            DeprecationWarning,
-            stacklevel=3,
+def _api(model: ModelInfo) -> _Api:
+    """Pick the API that serves a model, or raise."""
+    by_name = _APIS.get(model.vendor)
+    if by_name is None:
+        raise LLMCatalogError(
+            f'Model "{model.key}" has the vendor "{model.vendor}", which the '
+            "LiteLLM adapter cannot drive. It drives "
+            + ", ".join(f'"{vendor}"' for vendor in _APIS)
+            + '. A server that speaks OpenAI\'s API is the "openai" vendor at '
+            'another "baseURL".'
         )
-        return legacy
-    return default
+    api = by_name.get(model.api)
+    if api is None:
+        offered = ", ".join(f'"{name}"' for name in by_name if name is not None)
+        raise LLMCatalogError(
+            f'Model "{model.key}" sets api="{model.api}", which the LiteLLM '
+            f'adapter does not offer for the vendor "{model.vendor}". Leave it '
+            f"out, or use one of {offered}."
+        )
+    return api
+
+
+@dataclass(frozen=True)
+class _Call:
+    """One call, ready to be passed on to LiteLLM's built-in provider."""
+
+    model: ResolvedModel
+    api: _Api
+    # The timeout LiteLLM resolved for this call.
+    timeout: float | httpx.Timeout | None
+    # The arguments of `litellm.completion` / `litellm.acompletion`, without
+    # the client.
+    kwargs: dict[str, Any]
 
 
 class ChatCatalogLLM(CustomLLM):
-    """A catalog-driven LiteLLM custom provider (in-process and proxy).
+    """A LiteLLM custom provider that calls the models of a catalog config.
 
-    ``header_rewrite`` / ``body_rewrite`` are passed through to every
-    :class:`~llm_catalog.core.GatewayTransport` this handler builds — the
-    escape hatch for gateways that need a header tweaked or part of a vendor
-    payload adjusted. Both hooks run after the URL rewrite. The module-level
-    ``handler`` uses no hooks; instantiate your own ``ChatCatalogLLM`` (and
-    reference it from ``custom_provider_map``) to use them.
+    ``config`` is a ready :class:`~llm_catalog.core.Catalog`, a validated
+    :class:`~llm_catalog.core.CatalogConfig`, the mapping parsed from the
+    config JSON, or the path of that JSON file. Left out, the file is the one
+    the ``LLM_CATALOG_CONFIG`` environment variable names, or
+    ``ai-sdk-catalog.json`` in the current directory. A file is read at the
+    first call, not here.
+
+    ``env`` and ``required_roles`` are passed on to the
+    :class:`~llm_catalog.core.Catalog` built here (see there). A ready
+    :class:`~llm_catalog.core.Catalog` already has its own, so they cannot be
+    given with one.
+
+    ``header_rewrite`` and ``body_rewrite`` are passed on to every
+    :class:`~llm_catalog.core.GatewayTransport` built here: the way out for a
+    gateway that needs a header changed or part of a request body adjusted.
+    Both run after the URL is rewritten, so they can tell requests apart by
+    ``request.url``. The module-level ``handler`` has neither: build a
+    ``ChatCatalogLLM`` of your own, and name it in ``custom_provider_map``, to
+    use them.
     """
 
     def __init__(
         self,
-        config_path: str | Path | None = None,
-        catalog: Catalog | None = None,
+        config: Catalog | CatalogConfig | Mapping[str, Any] | str | Path | None = None,
         *,
+        env: Lookup | Mapping[str, str] | None = None,
+        required_roles: Sequence[str] | None = None,
         header_rewrite: HeaderRewrite | None = None,
         body_rewrite: BodyRewrite | None = None,
     ) -> None:
-        self._config_path = config_path
-        self._catalog = catalog
+        if isinstance(config, Catalog) and (
+            env is not None or required_roles is not None
+        ):
+            raise TypeError(
+                '"env" and "required_roles" belong to the Catalog: pass them '
+                "where it is built."
+            )
+        self._source = config
+        self._env = env
+        self._required_roles = required_roles
+        self._catalog = config if isinstance(config, Catalog) else None
         self._header_rewrite = header_rewrite
         self._body_rewrite = body_rewrite
 
-    # --- config / resolution ------------------------------------------------
+    # --- the catalog ---------------------------------------------------------
 
     def get_catalog(self) -> Catalog:
-        """Return the catalog, loading its config JSON from disk on first use.
+        """Return the catalog, building it from its config on first use.
 
-        This adapter is the deployment edge (the proxy points at a file via
-        ``LLM_CATALOG_CONFIG``), so the file read lives here — core itself
-        never touches the filesystem. Without an explicit path the search
-        order is ``LLM_CATALOG_CONFIG``, then ``ai-sdk-catalog.json``, then
-        the legacy ``llm-catalog.json`` (with a :class:`DeprecationWarning`).
+        This adapter is where a deployment meets the config (a proxy names a
+        file with ``LLM_CATALOG_CONFIG``), so the file is read here: the core
+        never touches the filesystem.
         """
         if self._catalog is None:
-            path = (
-                Path(self._config_path) if self._config_path else _default_config_path()
+            source = self._source
+            if source is None or isinstance(source, str | Path):
+                path = Path(
+                    source or os.environ.get(CONFIG_ENV_VAR) or _DEFAULT_CONFIG_PATH
+                )
+                try:
+                    source = json.loads(path.read_text(encoding="utf-8"))
+                except json.JSONDecodeError as exc:
+                    raise ConfigError(f"{path}: not valid JSON: {exc}") from exc
+            self._catalog = (
+                source
+                if isinstance(source, Catalog)
+                else Catalog(source, env=self._env, required_roles=self._required_roles)
             )
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError as exc:
-                raise ConfigError(f"{path}: not valid JSON: {exc}") from exc
-            self._catalog = Catalog(data)
         return self._catalog
 
     def set_catalog(self, catalog: Catalog) -> None:
-        """Inject a catalog directly (used by the proxy launcher and tests)."""
+        """Put a ready catalog in the place of the config this handler had."""
+        self._source = catalog
         self._catalog = catalog
 
     def reload(self) -> None:
-        """Drop the cached catalog so the next call re-reads it from disk."""
+        """Forget the catalog, so the next call reads its config file again."""
         self._catalog = None
 
-    def _resolve(
-        self, model: str, litellm_params: Mapping[str, Any] | None
-    ) -> ResolvedModel:
-        catalog = self.get_catalog()
-        # A model string "{provider}/{name}" reaches us as name="{name}"; the
-        # provider name comes through litellm_params.
-        if model in catalog.config.roles:
-            return catalog.resolve_role(model)
-        provider_id = (litellm_params or {}).get("custom_llm_provider")
-        if provider_id:
-            return catalog.resolve_key(f"{provider_id}:{model}")
-        if ":" in model:
-            return catalog.resolve_key(model)
-        raise ResolutionError(
-            f'Cannot resolve "{model}": it is not a role and no provider was supplied.'
-        )
+    def _model_id(self, model: str, litellm_params: Mapping[str, Any] | None) -> str:
+        """Return the role or the address a LiteLLM model string asks for.
+
+        LiteLLM hands over ``"examplegw/fast"`` in two parts: the provider it
+        found this handler by, and the rest as ``model``. The rest is a role
+        when the config has one of that name, and otherwise a model of that
+        provider.
+        """
+        if model in self.get_catalog().roles():
+            return model
+        provider = (litellm_params or {}).get("custom_llm_provider")
+        if not provider:
+            raise LLMCatalogError(
+                f'"{model}" is not a role, and LiteLLM named no provider it '
+                "could be a model of."
+            )
+        return f"{provider}:{model}"
 
     def _prep(
         self,
         model: str,
+        messages: Sequence[Any],
         optional_params: Mapping[str, Any] | None,
         litellm_params: Mapping[str, Any] | None,
-    ) -> tuple[ResolvedModel, str, dict[str, Any]]:
-        rm = self._resolve(model, litellm_params)
-        prefix = _VENDOR_TO_LITELLM.get(rm.vendor)
-        if prefix is None:
-            # The config schema accepts every ai-sdk-catalog vendor so a shared
-            # file validates as-is; this adapter can only drive these four.
-            raise ResolutionError(
-                f'Vendor "{rm.vendor}" (model "{rm.key}") '
-                "is not supported by the LiteLLM adapter. Supported vendors: "
-                f"{sorted(_VENDOR_TO_LITELLM)}."
-            )
-        # Gateway paths use the slug; a direct call carries the model id itself.
-        inner_model = f"{prefix}/{rm.slug or rm.model_id}"
-        # provider/model settings are defaults; the caller's params win.
+        timeout: float | httpx.Timeout | None,
+    ) -> _Call:
+        catalog = self.get_catalog()
+        model_id = self._model_id(model, litellm_params)
+        # What the config gets wrong is said before any value is looked up.
+        api = _api(catalog.describe(model_id))
+        rm = catalog.resolve(model_id)
+        # The config's settings are defaults: what the caller passes wins.
         params: dict[str, Any] = {
             **to_litellm_settings(rm.settings),
             **(optional_params or {}),
         }
-        params.pop("stream", None)  # set explicitly per method
-        return rm, inner_model, params
+        params.pop("stream", None)  # each method sets it itself
+        return _Call(
+            model=rm,
+            api=api,
+            timeout=timeout,
+            kwargs={
+                "model": f"{api.prefix}{rm.sdk_id}",
+                "messages": list(messages),
+                # None for the vendor's own endpoint: LiteLLM then uses its own.
+                "api_base": rm.sdk_base_url,
+                # None leaves the key to LiteLLM, which reads the vendor's own
+                # environment variable.
+                "api_key": rm.sdk_api_key,
+                "timeout": timeout,
+                **params,
+            },
+        )
 
-    # --- client construction (transport carries the path rewrite) -----------
-    # A gateway model gets the path rewrite; a direct model (path_template is
-    # None) only the declarative headers/query and the code-level hooks.
+    # --- the clients that carry the transport --------------------------------
+    # The client is built anew for each call, with the timeout LiteLLM resolved
+    # for it. The inner call gets that timeout too, but LiteLLM's Gemini code
+    # drops it for plain (not streaming) calls when it is handed a client, so
+    # the client has to carry it as well.
     #
-    # The clients are ``httpx`` ones because LiteLLM is built on ``httpx``: its
-    # own handlers are, and so are the clients it hands the OpenAI SDK. OpenAI
-    # SDK 3.x annotates ``http_client`` as ``httpx2`` only but accepts an
+    # OpenAI SDK 3.x annotates ``http_client`` as ``httpx2`` only but accepts an
     # ``httpx`` client at runtime (the path LiteLLM itself relies on), hence
     # the ``ty: ignore`` below.
-    #
-    # ``timeout`` is the one LiteLLM resolved for this call. The inner call gets
-    # it too, but LiteLLM's Gemini code drops it for plain (not streaming) calls
-    # when it is handed a client, so the client has to carry it as well.
 
-    def _async_client(
-        self, rm: ResolvedModel, timeout: float | httpx.Timeout | None
-    ) -> AsyncHTTPHandler | AsyncOpenAI:
-        transport = GatewayTransport.for_model(
-            httpx.AsyncHTTPTransport(),
-            rm,
-            header_rewrite=self._header_rewrite,
-            body_rewrite=self._body_rewrite,
-        )
-        if _VENDOR_TO_LITELLM.get(rm.vendor) == "openai":
-            client = httpx.AsyncClient(transport=transport)
-            return AsyncOpenAI(
-                api_key=rm.api_key(),
-                base_url=rm.base_url,
-                http_client=client,  # ty: ignore[invalid-argument-type]
-            )
-        # After a connection error the handler retries on a new client, which it
-        # builds around this transport. Redirects stay off, as with a plain httpx
-        # client: the transport would send every hop back to the gateway path.
-        return AsyncHTTPHandler(
-            timeout=timeout, transport=transport, follow_redirects=False
-        )
-
-    def _sync_client(
-        self, rm: ResolvedModel, timeout: float | httpx.Timeout | None
-    ) -> HTTPHandler | OpenAI:
+    def _sync_client(self, call: _Call) -> HTTPHandler | OpenAI:
+        rm = call.model
         client = httpx.Client(
             transport=GatewayTransportSync.for_model(
                 httpx.HTTPTransport(),
                 rm,
+                sdk_root=call.api.sdk_root,
                 header_rewrite=self._header_rewrite,
                 body_rewrite=self._body_rewrite,
             ),
-            timeout=timeout,
+            timeout=call.timeout,
         )
-        if _VENDOR_TO_LITELLM.get(rm.vendor) == "openai":
+        if call.api.openai_sdk:
             return OpenAI(
-                api_key=rm.api_key(),
-                base_url=rm.base_url,
+                api_key=call.kwargs["api_key"],
+                base_url=rm.sdk_base_url,
                 http_client=client,  # ty: ignore[invalid-argument-type]
             )
         return HTTPHandler(client=client)
+
+    def _async_client(self, call: _Call) -> AsyncHTTPHandler | AsyncOpenAI:
+        rm = call.model
+        transport = GatewayTransport.for_model(
+            httpx.AsyncHTTPTransport(),
+            rm,
+            sdk_root=call.api.sdk_root,
+            header_rewrite=self._header_rewrite,
+            body_rewrite=self._body_rewrite,
+        )
+        if call.api.openai_sdk:
+            return AsyncOpenAI(
+                api_key=call.kwargs["api_key"],
+                base_url=rm.sdk_base_url,
+                http_client=httpx.AsyncClient(transport=transport),  # ty: ignore[invalid-argument-type]
+            )
+        # After a connection error the handler retries on a new client, which it
+        # builds around this transport. Redirects stay off, as with a plain httpx
+        # client: the transport would send every hop back to the gateway's path.
+        return AsyncHTTPHandler(
+            timeout=call.timeout, transport=transport, follow_redirects=False
+        )
 
     # --- CustomLLM interface ------------------------------------------------
     # LiteLLM 1.109 annotates these parameters as ``list``/``dict`` and newer
@@ -275,17 +379,9 @@ class ChatCatalogLLM(CustomLLM):
         timeout: Any = None,
         client: Any = None,
     ) -> ModelResponse:
-        rm, inner_model, params = self._prep(model, optional_params, litellm_params)
+        call = self._prep(model, messages, optional_params, litellm_params, timeout)
         return _as_response(
-            litellm.completion(
-                model=inner_model,
-                messages=list(messages),
-                api_base=rm.base_url,
-                api_key=rm.api_key(),
-                client=self._sync_client(rm, timeout),
-                timeout=timeout,
-                **params,
-            )
+            litellm.completion(client=self._sync_client(call), **call.kwargs)
         )
 
     async def acompletion(
@@ -307,17 +403,15 @@ class ChatCatalogLLM(CustomLLM):
         timeout: Any = None,
         client: Any = None,
     ) -> ModelResponse:
-        rm, inner_model, params = self._prep(model, optional_params, litellm_params)
-        return _as_response(
-            await litellm.acompletion(
-                model=inner_model,
-                messages=list(messages),
-                api_base=rm.base_url,
-                api_key=rm.api_key(),
-                client=self._async_client(rm, timeout),
-                timeout=timeout,
-                **params,
+        call = self._prep(model, messages, optional_params, litellm_params, timeout)
+        if not call.api.async_client:
+            return _as_response(
+                await asyncio.to_thread(
+                    litellm.completion, client=self._sync_client(call), **call.kwargs
+                )
             )
+        return _as_response(
+            await litellm.acompletion(client=self._async_client(call), **call.kwargs)
         )
 
     def streaming(
@@ -339,17 +433,10 @@ class ChatCatalogLLM(CustomLLM):
         timeout: Any = None,
         client: Any = None,
     ) -> Iterator[GenericStreamingChunk]:
-        rm, inner_model, params = self._prep(model, optional_params, litellm_params)
+        call = self._prep(model, messages, optional_params, litellm_params, timeout)
         response = _as_stream(
             litellm.completion(
-                model=inner_model,
-                messages=list(messages),
-                api_base=rm.base_url,
-                api_key=rm.api_key(),
-                client=self._sync_client(rm, timeout),
-                timeout=timeout,
-                stream=True,
-                **_stream_params(rm, params),
+                client=self._sync_client(call), stream=True, **call.kwargs
             )
         )
         for chunk in response:
@@ -374,17 +461,27 @@ class ChatCatalogLLM(CustomLLM):
         timeout: Any = None,
         client: Any = None,
     ) -> AsyncIterator[GenericStreamingChunk]:
-        rm, inner_model, params = self._prep(model, optional_params, litellm_params)
+        call = self._prep(model, messages, optional_params, litellm_params, timeout)
+        if not call.api.async_client:
+            chunks = iter(
+                _as_stream(
+                    await asyncio.to_thread(
+                        litellm.completion,
+                        client=self._sync_client(call),
+                        stream=True,
+                        **call.kwargs,
+                    )
+                )
+            )
+            # Each read of the stream waits on the network, so it runs in a
+            # thread as well. `next` gets a default because a StopIteration
+            # cannot cross from the thread into a coroutine.
+            while (chunk := await asyncio.to_thread(next, chunks, None)) is not None:
+                yield _to_generic_chunk(chunk)
+            return
         response = _as_stream(
             await litellm.acompletion(
-                model=inner_model,
-                messages=list(messages),
-                api_base=rm.base_url,
-                api_key=rm.api_key(),
-                client=self._async_client(rm, timeout),
-                timeout=timeout,
-                stream=True,
-                **_stream_params(rm, params),
+                client=self._async_client(call), stream=True, **call.kwargs
             )
         )
         async for chunk in response:
@@ -410,18 +507,6 @@ def _as_stream(result: object) -> CustomStreamWrapper:
         msg = f"LiteLLM returned {type(result).__name__} for a streaming call"
         raise TypeError(msg)
     return result
-
-
-def _stream_params(rm: ResolvedModel, params: dict[str, Any]) -> dict[str, Any]:
-    """Add the config's ``includeUsage`` to a streaming call's params.
-
-    ``includeUsage: true`` on an ``openai-compatible`` vendor or backend asks
-    for usage in streaming responses (``stream_options.include_usage``), as in
-    ai-sdk-catalog. The caller's own ``stream_options`` win.
-    """
-    if not rm.include_usage or "stream_options" in params:
-        return params
-    return {**params, "stream_options": {"include_usage": True}}
 
 
 def _to_generic_chunk(chunk: Any) -> GenericStreamingChunk:

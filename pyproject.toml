@@ -125,12 +125,10 @@ known-first-party = ["llm_catalog"]
     "PLR0911", # backend dispatch naturally has several returns
     "C901",    # the dispatch is simple despite the metric
 ]
-# GatewayTransport legitimately takes many configuration arguments (its one
-# constructor serves the httpx and httpx2 flavours), and the per-backend
-# slug/action extraction branches on backend.
+# A transport takes a gateway's whole layout as arguments (its one constructor
+# serves the httpx and httpx2 flavours).
 "packages/llm-catalog-core/src/llm_catalog/core/_rewrite.py" = [
-    "PLR0911", # extraction returns once per backend shape
-    "PLR0913", # transports take the full gateway config as arguments
+    "PLR0913", # the layout is the arguments
     "PLR0917", # keeping them positional-friendly matches httpx transport style
 ]
 # The whole-config validation naturally branches over every invariant.

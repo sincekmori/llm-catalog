@@ -22,7 +22,7 @@ classifiers = [
 dependencies = [
     # Pre-1.0 core treats minor bumps as breaking, so pin to the minor line the
     # adapter is developed and tested against.
-    "llm-catalog-core>=0.10.0,<0.11",
+    "llm-catalog-core>=0.11.0,<0.12",
     # Floor at the first LiteLLM that supports Python 3.15 and accepts
     # `openai>=3`, so this adapter shares an environment (and this repository's
     # lockfile) with the other adapters. LiteLLM is still built on httpx, so
