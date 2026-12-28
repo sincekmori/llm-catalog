@@ -68,7 +68,9 @@ jobs:
 
       - name: Copy the price snapshot
         run: |
-          curl --fail --silent --show-error --location --output "$COSTS" "$SOURCE"
+          # Nobody watches this run, so a server that is busy for a moment is
+          # asked again: curl waits 1, 2, 4, ... seconds between its tries.
+          curl --fail --silent --show-error --location --retry 6 --output "$COSTS" "$SOURCE"
           # Whatever came back has to be the table: vendors, each with models.
           python3 - "$COSTS" <<'PY'
           import json
