@@ -368,9 +368,9 @@ async def test_anthropic_reaches_gateway_url(pac: PydanticAICatalog, wire) -> No
     wire.json = _ANTHROPIC_RESP
     await _run(pac.model("reasoning"))
     request = wire.requests[0]
-    # The SDK sends "/v1/messages?beta=true" below the model's place. The
-    # "/v1" is taken out, and the SDK's own query string is kept.
-    assert str(request.url) == f"{BASE}/anthropic/light-anthropic/messages?beta=true"
+    # The SDK sends "/v1/messages?beta=true" below its base URL. The gateway's
+    # URL ends with the path, and the SDK's own query string is kept.
+    assert str(request.url) == f"{BASE}/anthropic/light-anthropic?beta=true"
     assert request.headers["x-api-key"] == "test-key"
 
 
@@ -378,7 +378,7 @@ async def test_openai_chat_reaches_gateway_url(pac: PydanticAICatalog, wire) -> 
     wire.json = _OPENAI_CHAT_RESP
     await _run(pac.model("fast"))
     request = wire.requests[0]
-    assert str(request.url) == f"{BASE}/gpt/oai-light/chat/completions"
+    assert str(request.url) == f"{BASE}/gpt/oai-light"
     assert request.headers["authorization"] == "Bearer test-key"
     # The slug is the name in the URL only: the SDK is given the model's id.
     assert json.loads(request.content)["model"] == "light-openai"
@@ -388,7 +388,7 @@ async def test_openai_responses_reaches_gateway_url(
     pac: PydanticAICatalog, wire
 ) -> None:
     await _run(pac.model("respond"))
-    assert str(wire.requests[0].url) == f"{BASE}/gpt/resp-openai/responses"
+    assert str(wire.requests[0].url) == f"{BASE}/gpt/resp-openai"
 
 
 async def test_google_reaches_gateway_url(pac: PydanticAICatalog, wire) -> None:
@@ -409,17 +409,34 @@ async def test_google_method_gets_the_gateways_name(
     )
 
 
+@pytest.mark.parametrize(
+    ("role", "url"),
+    [
+        ("reasoning", f"{BASE}/anthropic/light-anthropic?beta=true"),
+        ("fast", f"{BASE}/gpt/oai-light"),
+        ("respond", f"{BASE}/gpt/resp-openai"),
+    ],
+)
+async def test_a_streamed_call_reaches_the_same_url(
+    pac: PydanticAICatalog, wire, role: str, url: str
+) -> None:
+    await _run_stream(pac.model(role))
+    request = wire.requests[0]
+    assert json.loads(request.content)["stream"] is True
+    assert str(request.url) == url
+
+
 async def test_google_path_without_a_method(config_dict: dict, wire) -> None:
-    # A path with no "{method}" is the model's place, and the SDK's own path
-    # follows it, without the "/v1beta" the config's base URL stands for.
+    # A path with no "{method}" is where the URL ends for Google too, so only
+    # the SDK's query string tells a streamed call from a plain one.
     config_dict["providers"]["examplegw"]["routes"]["google"] = {
         "path": "gemini/{model}"
     }
     pac = PydanticAICatalog(config_dict, transport_factory=wire.transport)
     await _run(pac.model("search"))
-    assert str(wire.requests[0].url) == (
-        f"{BASE}/gemini/search-google/models/search-google:generateContent"
-    )
+    assert str(wire.requests[-1].url) == f"{BASE}/gemini/search-google"
+    await _run_stream(pac.model("search"))
+    assert str(wire.requests[-1].url) == f"{BASE}/gemini/search-google?alt=sse"
 
 
 @pytest.mark.parametrize(
@@ -427,10 +444,10 @@ async def test_google_path_without_a_method(config_dict: dict, wire) -> None:
     [
         (
             "reasoning",
-            f"{BASE}/anthropic/light-anthropic/messages?beta=true&api-version=2026-01-01",
+            f"{BASE}/anthropic/light-anthropic?beta=true&api-version=2026-01-01",
         ),
-        ("fast", f"{BASE}/gpt/oai-light/chat/completions?api-version=2026-01-01"),
-        ("respond", f"{BASE}/gpt/resp-openai/responses?api-version=2026-01-01"),
+        ("fast", f"{BASE}/gpt/oai-light?api-version=2026-01-01"),
+        ("respond", f"{BASE}/gpt/resp-openai?api-version=2026-01-01"),
         (
             "search",
             f"{BASE}/gemini/search-google:generateContent?api-version=2026-01-01",
@@ -621,7 +638,7 @@ async def test_rewrite_hooks_reach_the_wire(config_dict: dict, wire) -> None:
     wire.json = _ANTHROPIC_RESP
     await _run(hooked.model("reasoning"))
     request = wire.requests[0]
-    url = f"{BASE}/anthropic/light-anthropic/messages?beta=true"
+    url = f"{BASE}/anthropic/light-anthropic?beta=true"
     assert str(request.url) == url
     assert urls == [url]
     assert request.headers["x-gateway-extra"] == "on"

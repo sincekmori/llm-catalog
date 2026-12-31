@@ -165,24 +165,24 @@ _GOOGLE_STREAM = _sse(_google_chunk("he"), _google_chunk("llo", finishReason="ST
 APIS = [
     pytest.param(
         "light-anthropic",
-        "/base/anthropic/light-anthropic/messages",
-        "/base/anthropic/light-anthropic/messages",
+        "/base/anthropic/light-anthropic",
+        "/base/anthropic/light-anthropic",
         _ANTHROPIC,
         _ANTHROPIC_STREAM,
         id="anthropic",
     ),
     pytest.param(
         "light-openai",
-        "/base/gpt/oai-light/chat/completions",
-        "/base/gpt/oai-light/chat/completions",
+        "/base/gpt/oai-light",
+        "/base/gpt/oai-light",
         _CHAT,
         _CHAT_STREAM,
         id="openai-chat",
     ),
     pytest.param(
         "resp-openai",
-        "/base/gpt/resp-openai/responses",
-        "/base/gpt/resp-openai/responses",
+        "/base/gpt/resp-openai",
+        "/base/gpt/resp-openai",
         _RESPONSES,
         _RESPONSES_STREAM,
         id="openai-responses",
@@ -269,7 +269,7 @@ def test_responses_of_a_model_litellm_does_not_know_come_whole(registered) -> No
         resp = litellm.completion(model="examplegw/own-name", messages=HI, stream=True)
         assert isinstance(resp, CustomStreamWrapper)
         assert _pieces(list(resp)) == "hello"
-        request = _arrived(mock, "/base/gpt/own-name/responses")
+        request = _arrived(mock, "/base/gpt/own-name")
     assert not json.loads(request.content).get("stream")
 
 
@@ -280,7 +280,7 @@ def test_the_sdk_is_given_the_models_own_id(registered, config_dict) -> None:
     with respx.mock as mock:
         mock.route().respond(200, json=_CHAT)
         litellm.completion(model="examplegw/fast", messages=HI)
-        request = _arrived(mock, "/base/gpt/oai-light/chat/completions")
+        request = _arrived(mock, "/base/gpt/oai-light")
     assert json.loads(request.content)["model"] == "gpt-real-id"
 
 
@@ -445,7 +445,7 @@ async def test_timeout_reaches_the_gateway(registered, model, stream, seconds) -
 async def test_retry_after_a_connection_error_goes_to_the_gateway(registered) -> None:
     # LiteLLM's async handler retries once, on a new client that it builds itself.
     with respx.mock as mock:
-        route = mock.post(f"{BASE}/anthropic/light-anthropic/messages").mock(
+        route = mock.post(f"{BASE}/anthropic/light-anthropic").mock(
             side_effect=[
                 httpx.ConnectError("refused"),
                 httpx.Response(200, json=_ANTHROPIC),
@@ -468,7 +468,7 @@ def test_rewrite_hooks_reach_the_wire(config_dict) -> None:
     with respx.mock as mock:
         mock.route().respond(200, json=_ANTHROPIC)
         litellm.completion(client=handler._sync_client(call), **call.kwargs)
-        request = _arrived(mock, "/base/anthropic/light-anthropic/messages")
+        request = _arrived(mock, "/base/anthropic/light-anthropic")
     assert request.headers["x-gateway-extra"] == "on"
     assert request.content == b'{"replaced": true}'
 

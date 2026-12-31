@@ -345,14 +345,13 @@ async def test_models_are_reused_and_clients_closed(config_dict: dict, wire) -> 
     await cat.aclose()
 
 
-# --- a gateway gets the request at the model's place --------------------------
+# --- a gateway gets the request at its `path`, and nothing after it -----------
 
 
 async def test_anthropic_on_a_gateway(config_dict: dict, wire) -> None:
     request = await _sent(config_dict, wire, "reasoning")
-    # The SDK's "/v1/messages" follows the model's place, without the "/v1"
-    # that a config's base URL already holds.
-    assert str(request.url) == f"{BASE}/anthropic/light-anthropic/messages"
+    # The SDK's own "/v1/messages" is gone: the URL ends with the path.
+    assert str(request.url) == f"{BASE}/anthropic/light-anthropic"
     assert request.headers["x-api-key"] == "test-key"  # the gateway's key
     assert json.loads(request.content)["model"] == "light-anthropic"
 
@@ -360,7 +359,7 @@ async def test_anthropic_on_a_gateway(config_dict: dict, wire) -> None:
 async def test_openai_chat_on_a_gateway(config_dict: dict, wire) -> None:
     request = await _sent(config_dict, wire, "fast")
     # The slug is the name in the URL; the body keeps the model's id.
-    assert str(request.url) == f"{BASE}/gpt/oai-light/chat/completions"
+    assert str(request.url) == f"{BASE}/gpt/oai-light"
     assert request.headers["authorization"] == "Bearer test-key"
     body = json.loads(request.content)
     assert body["model"] == "light-openai"
@@ -369,11 +368,29 @@ async def test_openai_chat_on_a_gateway(config_dict: dict, wire) -> None:
 
 async def test_openai_responses_on_a_gateway(config_dict: dict, wire) -> None:
     request = await _sent(config_dict, wire, "respond")
-    assert str(request.url) == f"{BASE}/gpt/resp-openai/responses"
+    assert str(request.url) == f"{BASE}/gpt/resp-openai"
     # A Responses API body ("input"), not a Chat Completions one ("messages").
     body = json.loads(request.content)
     assert "input" in body
     assert "messages" not in body
+
+
+@pytest.mark.parametrize(
+    ("role", "url"),
+    [
+        ("reasoning", f"{BASE}/anthropic/light-anthropic"),
+        ("fast", f"{BASE}/gpt/oai-light"),
+        ("respond", f"{BASE}/gpt/resp-openai"),
+    ],
+)
+async def test_plain_and_streamed_calls_reach_one_url(
+    config_dict: dict, wire, role: str, url: str
+) -> None:
+    async with AISDKCatalog(config_dict, transport_factory=wire.transport) as cat:
+        with contextlib.suppress(ai.AIError):
+            await ai.generate(cat.model(role), [ai.user_message("hi")])
+        await _send(cat.model(role))
+    assert [str(request.url) for request in wire.requests] == [url, url]
 
 
 async def test_the_configs_headers_and_query_arrive(config_dict: dict, wire) -> None:
@@ -385,7 +402,7 @@ async def test_the_configs_headers_and_query_arrive(config_dict: dict, wire) -> 
     gateway["query"] = {"api-version": "2026-01-01"}
     request = await _sent(config_dict, wire, "reasoning")
     assert str(request.url) == (
-        f"{BASE}/anthropic/light-anthropic/messages?api-version=2026-01-01"
+        f"{BASE}/anthropic/light-anthropic?api-version=2026-01-01"
     )
     # On top of the key the SDK sends its own way.
     assert request.headers["authorization"] == "Bearer test-key"
@@ -497,7 +514,7 @@ async def test_rewrite_hooks_reach_the_wire(config_dict: dict, wire) -> None:
         header_rewrite=add_header,
         body_rewrite=lambda _request: b'{"replaced": true}',
     )
-    assert request.url.path == "/base/anthropic/light-anthropic/messages"
+    assert request.url.path == "/base/anthropic/light-anthropic"
     assert request.headers["x-gateway-extra"] == "on"
     assert request.content == b'{"replaced": true}'
 

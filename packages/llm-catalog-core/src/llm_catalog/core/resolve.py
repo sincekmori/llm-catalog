@@ -87,9 +87,11 @@ class ResolvedModel(ModelInfo):
         """The base URL to hand the vendor's SDK, or ``None`` for its own.
 
         With a ``path`` such as ``"openai/{model}"`` it is the model's place
-        on the gateway, and the SDK's own path follows it. A path with
-        ``{method}`` replaces the SDK's path instead, which is the transport's
-        work, so the SDK is given the gateway's base.
+        on the gateway, which is the whole URL of a request. The SDK still
+        adds its own path to it (``/chat/completions``, say), and
+        ``GatewayTransport`` takes that off again, so an SDK used without the
+        transport sends to another URL. A path with ``{method}`` is filled in
+        by the transport, so the SDK is given the gateway's base.
         """
         if self.base_url is None:
             return None

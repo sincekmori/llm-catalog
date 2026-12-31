@@ -3,18 +3,21 @@
 """The request rewrite shared by the ``httpx`` and ``httpx2`` transports.
 
 A gateway lays out its URLs its own way, and a config says how (``path``,
-``methods``, ``query``). The rule is the one of ``ai-sdk-catalog``, so one
-config gives one URL in both languages:
+``methods``, ``query``):
 
-* A ``path`` such as ``"openai/{model}"`` is the model's place below the
-  gateway's base URL, and the vendor's own path follows it:
-  ``.../openai/gpt-6-astra/chat/completions``. The vendor's SDK is simply
-  given that place as its base URL
-  (:attr:`~llm_catalog.core.ResolvedModel.sdk_base_url`).
+* A ``path`` such as ``"openai/{model}"`` is where the URL ends, below the
+  gateway's base URL: ``.../openai/gpt-6-astra``. The path the vendor's SDK
+  adds (``/chat/completions``, ``/responses``, ``/messages``) is taken off,
+  and the query parameters it adds are kept. This differs from
+  ``ai-sdk-catalog``, where the vendor's path follows:
+  ``.../openai/gpt-6-astra/chat/completions``.
 * A ``path`` with ``{method}``, such as ``"google/{model}:{method}"``, is for
   a vendor whose own URLs end in ``{model}:{method}``. It replaces the
   vendor's path: ``.../google/gemini-3.8-flash:generateContent``. ``methods``
-  gives the gateway's names for the vendor's methods.
+  gives the gateway's names for the vendor's methods. ``ai-sdk-catalog``
+  builds the same URL.
+* With no ``path``, the vendor's path follows the base URL, as in
+  ``ai-sdk-catalog``.
 * ``query`` parameters are set on every request to the gateway.
 
 A ``GatewayTransport`` sits in the vendor SDK's HTTP client and does the part
@@ -97,6 +100,12 @@ def moved(
     root = f"{sdk_base_url or base_url}{sdk_root or ''}"
     if sdk_root and (url == root or url[len(root) : len(root) + 1] in {"/", "?"}):
         url = f"{sdk_base_url or base_url}{url[len(root) :]}"
+    # A path with no "{method}" is where the URL ends: the path the SDK added
+    # is taken off, and its query parameters stay.
+    name = slug or sdk_id
+    if path is not None and "{method}" not in path and name is not None:
+        _, mark, stated = url.partition("?")
+        url = place(base_url, path, name) + mark + stated
     # A path with "{method}" replaces the vendor's own, for a request whose URL
     # ends in "/{model}:{method}". Anything else the SDK sends is passed on.
     if path is not None and "{method}" in path and sdk_id is not None:
