@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.1](https://github.com/sincekmori/llm-catalog/compare/llm-catalog-core-v0.11.0...llm-catalog-core-v0.11.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **core:** end a request's URL with the config's `path` when that has no `{method}`, as 0.10.12 did and pull request 81 restored, and say in the package's README that `ai-sdk-catalog` lets the vendor's path follow there ([85a8a6b](https://github.com/sincekmori/llm-catalog/commit/85a8a6bbd4f14ceee66dea9ff05ece6c029eff40))
+
 ## [0.11.0](https://github.com/sincekmori/llm-catalog/compare/llm-catalog-core-v0.10.12...llm-catalog-core-v0.11.0) (2026-12-28)
 
 
