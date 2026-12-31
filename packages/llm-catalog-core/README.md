@@ -4,6 +4,7 @@ Runtime-agnostic core for [llm-catalog](https://github.com/sincekmori/llm-catalo
 It holds the config's schema (shipped as `schema.json` for editor validation), the catalog over a config, the `GatewayTransport` that sends a vendor SDK's requests to a gateway's layout, native LiteLLM codegen, and the models.dev price table that gives a model its `cost` when the config states none.
 
 The config is the one of the TypeScript [`ai-sdk-catalog`](https://github.com/sincekmori/ai-sdk-utils/tree/main/packages/catalog) (0.15), read by the same rules: one file drives both.
+One rule differs: a `path` without `{method}` is where a request's URL ends here, while `ai-sdk-catalog` lets the vendor's own path (such as `/chat/completions`) follow it.
 
 This package knows nothing about any runtime adapter and never touches the filesystem, so installing it pulls in neither Pydantic AI nor LiteLLM.
 Use it directly when you only need what a config says, or codegen.

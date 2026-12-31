@@ -21,7 +21,9 @@ the filesystem or the environment: ``{env:NAME}`` is filled in when a model is
 resolved (see :mod:`llm_catalog.core.env`).
 
 The one key this side adds is ``capabilities`` on a model. ``ai-sdk-catalog``
-refuses unknown keys, so keep it out of a file shared with TypeScript.
+refuses unknown keys, so keep it out of a file shared with TypeScript. The one
+rule that differs is that of a ``path`` without ``{method}``: a request's URL
+ends with it here, and there the vendor's own path follows it.
 """
 
 import re
