@@ -56,16 +56,30 @@ async def _sent(lib, config: dict[str, Any], model_id: str, sdk_path: str) -> An
     return seen[0]
 
 
-async def test_openai_path_follows_the_models_place(lib, config_dict) -> None:
-    request = await _sent(lib, config_dict, "fast", "/chat/completions")
-    assert str(request.url) == f"{BASE}/gpt/oai-light/chat/completions"
+@pytest.mark.parametrize(
+    ("role", "sdk_path", "place"),
+    [
+        ("fast", "/chat/completions", "gpt/oai-light"),
+        ("fast", "/responses", "gpt/oai-light"),
+        ("reasoning", "/v1/messages", "anthropic/light-anthropic"),
+    ],
+)
+async def test_a_path_with_no_method_is_where_the_url_ends(
+    lib, config_dict, role, sdk_path, place
+) -> None:
+    request = await _sent(lib, config_dict, role, sdk_path)
+    assert str(request.url) == f"{BASE}/{place}"
 
 
-async def test_anthropic_sdk_root_is_taken_out(lib, config_dict) -> None:
-    # The Python SDK adds "/v1/messages"; the TypeScript one adds "/messages"
-    # to a base that ends in "/v1". One config, one URL.
-    request = await _sent(lib, config_dict, "reasoning", "/v1/messages")
-    assert str(request.url) == f"{BASE}/anthropic/light-anthropic/messages"
+async def test_a_path_with_no_method_keeps_the_query(lib, config_dict) -> None:
+    # The SDK's own parameters stay, and the config's go on top of them.
+    config_dict["providers"]["examplegw"]["query"] = {"api-version": "2026-01-01"}
+    request = await _sent(
+        lib, config_dict, "reasoning", "/v1/messages?beta=true&api-version=old"
+    )
+    assert str(request.url) == (
+        f"{BASE}/anthropic/light-anthropic?beta=true&api-version=2026-01-01"
+    )
 
 
 async def test_google_path_with_a_method_replaces_the_sdks(lib, config_dict) -> None:
@@ -259,6 +273,6 @@ def test_sync_transport(lib, config_dict) -> None:
     )
     with lib.http.Client(transport=gateway) as client:
         client.post(f"{model.sdk_base_url}/v1/messages", json={"model": "m"})
-    assert str(seen[0].url) == f"{BASE}/anthropic/light-anthropic/messages"
+    assert str(seen[0].url) == f"{BASE}/anthropic/light-anthropic"
     assert json.loads(seen[0].content) == {"replaced": True}
     assert seen[0].headers["content-length"] == str(len(seen[0].content))

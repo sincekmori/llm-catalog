@@ -110,7 +110,7 @@ A config holds `providers`, each a place models are reached at, and `roles`, the
 
 - **A provider** is a table under its name. Its own fields describe one place: `vendor` (which vendor's API is spoken there; left out, the provider's name), `baseURL` (left out, the vendor's own endpoint), `apiKey`, `headers`, `query`, `api`, and the gateway layout `path` and `methods`.
 - **A gateway** is a provider with several `routes`, one for each vendor's API behind it. A route takes over the provider's fields and overrides the ones it states.
-- **The layout** is written with `{model}` and `{method}`. `"gpt/{model}"` is the model's place below the base URL, and the vendor's own path follows it: `.../gpt/light-openai/chat/completions`. A path with `{method}`, as Google's URLs need, replaces the vendor's path: `.../gemini/search-google:generateContent`, and `methods` gives the gateway's names for the vendor's methods. Both languages build the same URL from the same config.
+- **The layout** is written with `{model}` and `{method}`. A path without `{method}`, such as `"gpt/{model}"`, is where the URL ends: `.../gpt/light-openai`. The path the vendor's SDK adds (`/chat/completions`, `/responses`, `/messages`) is taken off, and query parameters are kept. TypeScript builds another URL here: `ai-sdk-catalog` lets the vendor's path follow, as in `.../gpt/light-openai/chat/completions`. A path with `{method}`, as Google's URLs need, is filled in with the vendor's method: `.../gemini/search-google:generateContent`, and `methods` gives the gateway's names for the vendor's methods. With `{method}`, or with no `path` at all, both languages build the same URL.
 - **A model** needs listing under `models` only to say something about it: which `route` serves it, the id the vendor's SDK is given when it differs (`as`), its name in the gateway's URL when that differs (`slug`), its `api`, `settings`, or `cost`. Any other `provider:model` address works as it is, wherever one route serves it.
 - **A role** is a model's address, or a table with `model` and default call `settings` of that use, which go on top of the provider's and the model's.
 - **`api`** says which of the vendor's APIs serves language models. For `openai`, left out means the Responses API and `"chat"` means Chat Completions, which is what most servers that speak OpenAI's API offer.
@@ -129,7 +129,8 @@ See [`examples/ai-sdk-catalog.example.json`](examples/ai-sdk-catalog.example.jso
 `llm-catalog-core` ships the schema as `schema.json` inside the package (`llm_catalog/core/schema.json`; also `llm_catalog.core.config_json_schema()`), so editors validate and autocomplete the file; point `"$schema"` at whichever side's schema fits your repo.
 Validation is strict on both sides: an unknown key fails loudly instead of being dropped.
 
-Two things differ between the languages.
+Three things differ between the languages.
+A `path` without `{method}` gives another URL in each, as described under "The layout" above.
 The one key Python adds is `capabilities` on a model (structured-output mode, grounding tools); `ai-sdk-catalog` refuses unknown keys, so keep `capabilities` out of a file shared with TypeScript (its defaults then apply here) and use it only in Python-only configs.
 And `options` and `settings.providerOptions` are settings of the TypeScript AI SDK's own providers: they are read here, so a shared file validates, and handed on as data, but the Python runtimes are not given them.
 
